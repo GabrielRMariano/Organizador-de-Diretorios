@@ -687,26 +687,43 @@ class BackupOrganizerApp:
         )
 
     def _drain_queue(self) -> None:
+        latest_scan_status: str | None = None
+        latest_progress: tuple[int, int, str] | None = None
+        batched_logs: list[str] = []
+        terminal_events: list[tuple[str, object]] = []
+
         try:
             while True:
                 kind, payload = self.ui_queue.get_nowait()
                 if kind == "scan_status":
-                    self.progress_text.set(str(payload))
-                elif kind == "scan_done":
-                    slot_paths, scan, execute_after = payload
-                    self._on_scan_finished(slot_paths, scan, execute_after)
+                    latest_scan_status = str(payload)
                 elif kind == "progress":
-                    current, total, detail = payload
-                    self.progress_bar.configure(maximum=max(total, 1), value=current)
-                    self.progress_text.set(f"[{current}/{total}] {detail}")
+                    latest_progress = payload
                 elif kind == "log":
-                    self._append_log(str(payload))
-                elif kind == "done":
-                    self._finish_execution(payload)
-                elif kind == "worker_error":
-                    self._handle_worker_error(str(payload))
+                    batched_logs.append(str(payload))
+                else:
+                    terminal_events.append((kind, payload))
         except queue.Empty:
             pass
+
+        if latest_scan_status is not None:
+            self.progress_text.set(latest_scan_status)
+        if latest_progress is not None:
+            current, total, detail = latest_progress
+            self.progress_bar.configure(maximum=max(total, 1), value=current)
+            self.progress_text.set(f"[{current}/{total}] {detail}")
+        if batched_logs:
+            self._append_log("\n".join(batched_logs))
+
+        for kind, payload in terminal_events:
+            if kind == "scan_done":
+                slot_paths, scan, execute_after = payload
+                self._on_scan_finished(slot_paths, scan, execute_after)
+            elif kind == "done":
+                self._finish_execution(payload)
+            elif kind == "worker_error":
+                self._handle_worker_error(str(payload))
+
         self.root.after(80, self._drain_queue)
 
     def _handle_worker_error(self, error_text: str) -> None:
@@ -740,24 +757,36 @@ class BackupOrganizerApp:
             except OSError as exc:
                 self._append_log(f"Não foi possível salvar relatório automático: {exc}")
 
+        speed_info = (
+            f" ({exec_summary.average_speed_mb_s:.1f} MB/s)"
+            if exec_summary.average_speed_mb_s >= 0.1
+            else ""
+        )
         status_word = "Cancelado" if exec_summary.cancelled else "Finalizado"
         self.progress_text.set(
-            f"{status_word} — Sucesso: {exec_summary.total_succeeded} | "
+            f"{status_word}{speed_info} — Sucesso: {exec_summary.total_succeeded} | "
             f"Protegidos (HD cheio): {exec_summary.total_skipped_full_disk} | "
             f"Com erros: {exec_summary.total_with_errors}"
         )
         self.summary_var.set(
             f"Movidos: {exec_summary.total_moved_files} | "
             f"Atualizados: {exec_summary.total_overwritten_files} | "
-            f"HD cheio: {exec_summary.total_skipped_full_disk}"
+            f"HD cheio: {exec_summary.total_skipped_full_disk}{speed_info}"
         )
 
+        speed_line = (
+            f"• Volume copiado entre discos: {format_bytes(exec_summary.total_transferred_bytes)} "
+            f"(média {exec_summary.average_speed_mb_s:.1f} MB/s)\n"
+            if exec_summary.total_transferred_bytes > 0
+            else ""
+        )
         msg = (
             f"Processo {status_word.lower()}!\n\n"
             f"• Backups organizados com sucesso: {exec_summary.total_succeeded}\n"
             f"• Mantidos intactos na origem (HD destino cheio): {exec_summary.total_skipped_full_disk}\n"
             f"• Manobras automáticas entre HDs cheios: {exec_summary.staging_maneuvers}\n"
             f"• Backups com erro: {exec_summary.total_with_errors}\n"
+            f"{speed_line}"
             f"• Arquivos movidos: {exec_summary.total_moved_files}\n"
             f"• Arquivos sobrescritos (mais novos): {exec_summary.total_overwritten_files}\n"
             f"• Arquivos mantidos no destino (já mais novos): {exec_summary.total_kept_dest_files}"

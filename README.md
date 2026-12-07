@@ -34,12 +34,12 @@ Aplicação em Python com interface gráfica para Windows criada para organizar 
   - Analisa todos os discos e exibe na tabela exatamente o que será movido ou mesclado, sem alterar nenhum arquivo.
 - **Mesclagem Inteligente de Duplicados**:
   - Quando uma pasta ou arquivo já existe no disco de destino (por exemplo, `Backup - 0845` presente em dois discos), o conteúdo é **mesclado**, sobrescrevendo apenas os arquivos cuja data de modificação seja mais recente e preservando arquivos já mais novos no destino.
-- **Cópia Verificada com SHA-256, `fsync` e Caminhos Longos**:
-  - Suporte nativo a caminhos longos do Windows (`\\?\`, acima de 260 caracteres) e proteção contra loops em junções/atalhos NTFS de perfis do Windows.
-  - Verificação prévia de espaço livre no disco de destino antes de copiar cada arquivo.
-  - Transferência entre discos via arquivo temporário (`.part_orgtmp`), gravação física forçada no disco (`os.fsync`) e **conferência de integridade bit a bit via hash SHA-256** antes de substituir o destino ou remover a origem.
-  - Proteção contra arquivos vazios (`0 bytes`) ou truncados para nunca sobrescrever um arquivo íntegro por um arquivo vazio.
-  - Pastas e arquivos internos do Windows na raiz dos discos (`$RECYCLE.BIN`, `System Volume Information`, `Recovery`, etc.) são ignorados automaticamente.
+- **Transferência de Alta Velocidade entre HDs (`fast_io.py`)**:
+  - **Motor nativo Win32 (`CopyFileExW` + `MoveFileExW`)**: executa a cópia direto na API nativa do kernel do Windows (sem gargalo de buffers em Python/GIL), preservando metadados em uma única operação e gravando a troca final com `MOVEFILE_WRITE_THROUGH` após conferir o tamanho do temporário `.part_orgtmp`.
+  - **I/O Direto sem Buffer (`COPY_FILE_NO_BUFFERING`) para arquivos grandes (`>= 8 MB`)**: mesmo mecanismo do `robocopy /J`, gravando via DMA direto nos setores físicos do HD sem saturar a memória RAM do Windows.
+  - **Transferência Paralela entre Pares de HDs Independentes**: quando há transferências entre discos distintos que não colidem (ex.: `Backup 02 -> Backup 01` ao mesmo tempo que `Backup 04 -> Backup 03`), transfere em paralelo dobrando a taxa total sem causar disputa de agulha no mesmo HD.
+  - **Pipeline para Milhares de Arquivos Pequenos (`< 512 KB`) + Varredura Paralela**: varre os 5 HDs simultaneamente usando metadados em cache do `os.scandir` (`DirEntry`) e agrupa arquivos pequenos em lotes concorrentes, mantendo arquivos maiores sequenciais e exibindo a velocidade real em **`MB/s`**.
+  - Suporte nativo a caminhos longos (`\\?\`), proteção contra loops em junções NTFS, proteção contra arquivos vazios (`0 bytes`) e filtro automático de pastas do Windows (`$RECYCLE.BIN`, `System Volume Information`, etc.).
 - **Relatório Automático**:
   - Ao término da organização, gera um arquivo `relatorio_organizacao_AAAAMMDD_HHMMSS.txt` detalhando todos os itens movidos, mesclados e eventuais avisos.
 
@@ -56,6 +56,7 @@ Organiza Pastas/
 │   ├── classifier.py        # Extração do número da máquina e classificação por faixa
 │   ├── config.py            # Constantes, faixas e filtro de arquivos de sistema
 │   ├── detector.py          # Detecção automática dos discos Backup 01 a Backup 05
+│   ├── fast_io.py           # Motor nativo Win32 (CopyFileExW / MoveFileExW) de alta velocidade
 │   ├── gui.py               # Interface gráfica (Tkinter / TTK) com simulação e progresso
 │   ├── mover.py             # Varredura, movimentação segura entre discos e mesclagem
 │   └── report.py            # Formatação e exportação de relatórios em texto

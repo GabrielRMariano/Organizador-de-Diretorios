@@ -75,6 +75,8 @@ def format_report_text(
                 f"  - Itens mantidos na origem por HD destino cheio: {execution_summary.total_skipped_full_disk}",
                 f"  - Manobras automáticas entre HDs cheios: {execution_summary.staging_maneuvers}",
                 f"  - Itens com erros: {execution_summary.total_with_errors}",
+                f"  - Volume copiado entre discos: {format_bytes(execution_summary.total_transferred_bytes)} "
+                f"(velocidade média: {execution_summary.average_speed_mb_s:.1f} MB/s)",
                 f"  - Arquivos movidos: {execution_summary.total_moved_files}",
                 f"  - Arquivos sobrescritos (mais recentes): {execution_summary.total_overwritten_files}",
                 f"  - Arquivos mantidos no destino (já mais recentes): {execution_summary.total_kept_dest_files}",
