@@ -18,9 +18,15 @@ Aplicação em Python com interface gráfica para Windows criada para organizar 
 
 ## Funcionalidades Principais
 
-- **Permissão de Administrador (UAC)**:
-  - O executável (`OrganizaBackups.exe`) possui manifesto `requireAdministrator` embutido para solicitar elevação automaticamente ao abrir.
-  - Quando executado via script Python, solicita elevação UAC automaticamente caso ainda não esteja rodando como Administrador.
+- **Permissão de Administrador Segura (UAC)**:
+  - Ao iniciar (tanto pelo `OrganizaBackups.exe` quanto via `python main.py`), solicita automaticamente elevação de Administrador via `ShellExecuteExW` (`runas`) monitorando se a nova janela iniciou com sucesso antes de encerrar o processo inicial.
+  - Se aberto a partir de pasta de rede ou unidade mapeada, copia automaticamente o executável para pasta pública local antes de elevar (evitando que o aplicativo feche por perda de mapeamento de rede na conta Administrador).
+  - Caso o usuário recuse o UAC, o programa **não fecha** — permanece aberto com aviso e botão para solicitar permissão de Administrador a qualquer momento.
+- **Gestão Inteligente para HDs Cheios**:
+  - Exibe em tempo real o espaço livre e percentual de uso de cada HD, além do balanço previsto (`Saindo`, `Entrando` e `Livre Final Previsto`).
+  - **Esvaziamento prioritário em múltiplas rodadas**: prioriza retirar primeiro os backups fora de lugar que estão ocupando HDs cheios antes de mover novos backups para esses HDs.
+  - **Manobra automática anti-impasse (Swap Staging)**: se dois HDs cheios precisarem trocar backups entre si, utiliza automaticamente uma área temporária segura (`.organiza_staging_temp`) em outro HD com espaço livre para destravar a transferência e remove a pasta temporária ao concluir.
+  - **Nunca divide pastas pela metade**: valida o espaço líquido + pico + margem de segurança do HD para a pasta inteira antes de iniciar; se um HD realmente esgotar sua capacidade física total, mantém os backups excedentes 100% intactos no HD de origem e registra no relatório.
 - **Reconhecimento Automático dos Discos Locais**:
   - Identifica automaticamente os discos `Backup 01` a `Backup 05` no computador onde é executado por meio dos compartilhamentos locais do Windows (`LanmanServer\Shares`), rótulos de volume das unidades montadas (`D:\`, `E:\`, etc.) ou subpastas.
   - Permite conferir ou ajustar manualmente qualquer caminho antes de iniciar.
@@ -85,7 +91,7 @@ Com o ambiente virtual ativado e o `pyinstaller` instalado:
 
 ```powershell
 .\.venv\Scripts\pip install pyinstaller
-.\.venv\Scripts\pyinstaller --noconfirm --clean --onefile --windowed --uac-admin --name OrganizaBackups main.py
+.\.venv\Scripts\pyinstaller --noconfirm --clean --onefile --windowed --name OrganizaBackups main.py
 ```
 
 O executável atualizado será gerado em `dist/OrganizaBackups.exe`.

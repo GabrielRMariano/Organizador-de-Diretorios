@@ -28,6 +28,8 @@ BACKUP_RANGES = (
 
 FALLBACK_SLOT = "Backup 05"
 
+STAGING_DIR_NAME = ".organiza_staging_temp"
+
 IGNORED_SYSTEM_NAMES = {
     "$recycle.bin",
     "$winreagent",
@@ -47,6 +49,7 @@ IGNORED_SYSTEM_NAMES = {
     "desktop.ini",
     "thumbs.db",
     "indexervolumeguid",
+    STAGING_DIR_NAME,
 }
 
 COMPOUND_EXTENSIONS = (
@@ -55,6 +58,18 @@ COMPOUND_EXTENSIONS = (
     ".tar.xz",
     ".tar.zst",
 )
+
+
+def format_bytes(num_bytes: int) -> str:
+    sign = "-" if num_bytes < 0 else ""
+    value = float(abs(num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{sign}{int(value)} {unit}"
+            return f"{sign}{value:.2f} {unit}"
+        value /= 1024.0
+    return f"{sign}{value:.2f} TB"
 
 
 def get_runtime_executable_path() -> str:
@@ -74,6 +89,8 @@ def is_ignored_entry(name: str, full_path: str) -> bool:
     if lowered.endswith(".part_orgtmp"):
         return True
     if lowered.startswith("relatorio_organizacao_") and lowered.endswith(".txt"):
+        return True
+    if lowered == "organiza_backups_erro.log":
         return True
     normalized_full = os.path.normcase(os.path.abspath(full_path))
     if normalized_full == get_runtime_executable_path():

@@ -5,15 +5,20 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import traceback
 from organizador.admin import is_admin, relaunch_as_admin
-from organizador.config import APP_TITLE, BACKUP_SLOTS, SLOT_DESCRIPTIONS
+from organizador.config import APP_TITLE, BACKUP_SLOTS, SLOT_DESCRIPTIONS, format_bytes
 from organizador.detector import detect_backup_disks, list_mounted_drives, match_backup_slot
 from organizador.mover import (
     ExecutionSummary,
+    MoveTask,
     ScanSummary,
     execute_organization_plan,
+    get_disk_safety_reserve,
+    query_disk_usage,
     scan_organization_plan,
     to_long_path,
+    validate_slot_paths,
 )
 from organizador.report import format_report_text, save_report_file
 
@@ -26,11 +31,13 @@ def enable_high_dpi() -> None:
 
 
 class BackupOrganizerApp:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, startup_admin_notice: str = "") -> None:
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("1100x760")
-        self.root.minsize(920, 640)
+        self.root.geometry("1160x780")
+        self.root.minsize(960, 660)
+        self.root.report_callback_exception = self._on_tk_exception
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
 
         self.path_vars: dict[str, tk.StringVar] = {
             slot: tk.StringVar() for slot in BACKUP_SLOTS
@@ -47,7 +54,47 @@ class BackupOrganizerApp:
         self._configure_styles()
         self._build_layout()
         self.auto_detect_disks(initial=True)
-        self.root.after(80, self._DrainQueue)
+        self.root.after(80, self._drain_queue)
+
+        if startup_admin_notice and not is_admin():
+            self._append_log(f"[PERMISSÃO] {startup_admin_notice}")
+            self.root.after(200, lambda: self._prompt_admin_on_open(startup_admin_notice))
+
+    def _on_tk_exception(self, exc_type, exc_value, exc_tb) -> None:
+        formatted = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        self._append_log(f"[ERRO INTERNO] {exc_value}")
+        try:
+            with open("organiza_backups_erro.log", "a", encoding="utf-8") as handle:
+                handle.write(formatted + "\n")
+        except OSError:
+            pass
+        messagebox.showerror(
+            APP_TITLE,
+            f"Ocorreu um erro inesperado, mas o aplicativo permaneceu aberto:\n\n{exc_value}",
+        )
+
+    def _on_close_window(self) -> None:
+        if self.is_running:
+            should_close = messagebox.askyesno(
+                APP_TITLE,
+                "Há uma operação em andamento.\n"
+                "Deseja cancelar de forma segura e fechar o aplicativo?",
+            )
+            if not should_close:
+                return
+            self.cancel_event.set()
+        self.root.destroy()
+
+    def _prompt_admin_on_open(self, reason: str) -> None:
+        retry = messagebox.askyesno(
+            APP_TITLE,
+            f"{reason}\n\n"
+            "Para evitar erros de acesso negado ao mover backups entre os HDs, "
+            "é recomendado executar como Administrador.\n\n"
+            "Deseja solicitar permissão de Administrador agora?",
+        )
+        if retry:
+            self._handle_elevate()
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -62,6 +109,8 @@ class BackupOrganizerApp:
         style.configure("SlotName.TLabel", font=("Segoe UI", 10, "bold"))
         style.configure("SlotDesc.TLabel", font=("Segoe UI", 9))
         style.configure("StatusOk.TLabel", foreground="forestgreen", font=("Segoe UI", 9, "bold"))
+        style.configure("StatusTight.TLabel", foreground="darkorange3", font=("Segoe UI", 9, "bold"))
+        style.configure("StatusFull.TLabel", foreground="firebrick", font=("Segoe UI", 9, "bold"))
         style.configure("StatusWarn.TLabel", foreground="darkorange3", font=("Segoe UI", 9, "bold"))
         style.configure("AdminOk.TLabel", foreground="forestgreen", font=("Segoe UI", 9, "bold"))
         style.configure("AdminWarn.TLabel", foreground="firebrick", font=("Segoe UI", 9, "bold"))
@@ -100,22 +149,26 @@ class BackupOrganizerApp:
         if is_admin():
             ttk.Label(
                 admin_box,
-                text="Modo Administrador Ativo",
+                text="Permissão: Administrador Ativo",
                 style="AdminOk.TLabel",
             ).pack(anchor=tk.E)
         else:
             ttk.Label(
                 admin_box,
-                text="Executando sem Administrador",
+                text="Sem Permissão de Administrador",
                 style="AdminWarn.TLabel",
             ).pack(anchor=tk.E)
             ttk.Button(
                 admin_box,
-                text="Reiniciar como Administrador",
+                text="Pedir Permissão de Administrador",
                 command=self._handle_elevate,
             ).pack(anchor=tk.E, pady=(4, 0))
 
-        disks_group = ttk.LabelFrame(container, text="Discos / Pastas de Backup", padding=10)
+        disks_group = ttk.LabelFrame(
+            container,
+            text="Discos / Pastas de Backup e Espaço Livre",
+            padding=10,
+        )
         disks_group.pack(fill=tk.X, pady=(0, 10))
         disks_group.columnconfigure(2, weight=1)
 
@@ -136,7 +189,7 @@ class BackupOrganizerApp:
                 lambda *_args, s=slot: self._update_slot_indicator(s),
             )
 
-            status_lbl = ttk.Label(disks_group, text="Pendente", width=15)
+            status_lbl = ttk.Label(disks_group, text="Pendente", width=28)
             status_lbl.grid(row=row_idx, column=3, sticky=tk.W, padx=(0, 8), pady=3)
             self.status_labels[slot] = status_lbl
 
@@ -173,7 +226,7 @@ class BackupOrganizerApp:
             controls_frame,
             text="1. Simular Organização",
             style="Action.TButton",
-            command=self.run_simulation,
+            command=lambda: self.start_scan_async(execute_after=False),
         )
         self.btn_simulate.pack(side=tk.LEFT, padx=(0, 8))
 
@@ -181,7 +234,7 @@ class BackupOrganizerApp:
             controls_frame,
             text="2. Organizar Backups Agora",
             style="Action.TButton",
-            command=self.run_execution,
+            command=self.request_execution,
         )
         self.btn_execute.pack(side=tk.LEFT, padx=(0, 8))
 
@@ -228,12 +281,12 @@ class BackupOrganizerApp:
 
         table_frame = ttk.LabelFrame(
             paned,
-            text="Pré-visualização de Movimentações e Mesclagens",
+            text="Pré-visualização de Movimentações, Tamanhos e Mesclagens",
             padding=6,
         )
         paned.add(table_frame, weight=3)
 
-        columns = ("name", "kind", "number", "source", "target", "action")
+        columns = ("name", "kind", "number", "size", "source", "target", "action")
         self.tree = ttk.Treeview(
             table_frame,
             columns=columns,
@@ -243,15 +296,17 @@ class BackupOrganizerApp:
         self.tree.heading("name", text="Pasta / Arquivo")
         self.tree.heading("kind", text="Tipo")
         self.tree.heading("number", text="Nº Máquina")
+        self.tree.heading("size", text="Tamanho")
         self.tree.heading("source", text="Origem")
         self.tree.heading("target", text="Destino")
         self.tree.heading("action", text="Operação")
 
-        self.tree.column("name", width=310, anchor=tk.W)
-        self.tree.column("kind", width=85, anchor=tk.CENTER)
-        self.tree.column("number", width=95, anchor=tk.CENTER)
-        self.tree.column("source", width=110, anchor=tk.CENTER)
-        self.tree.column("target", width=110, anchor=tk.CENTER)
+        self.tree.column("name", width=285, anchor=tk.W)
+        self.tree.column("kind", width=75, anchor=tk.CENTER)
+        self.tree.column("number", width=85, anchor=tk.CENTER)
+        self.tree.column("size", width=95, anchor=tk.E)
+        self.tree.column("source", width=100, anchor=tk.CENTER)
+        self.tree.column("target", width=100, anchor=tk.CENTER)
         self.tree.column("action", width=260, anchor=tk.W)
 
         tree_scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
@@ -259,12 +314,12 @@ class BackupOrganizerApp:
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
-        log_frame = ttk.LabelFrame(paned, text="Registro de Eventos", padding=6)
+        log_frame = ttk.LabelFrame(paned, text="Registro de Eventos e Diagnóstico de Espaço", padding=6)
         paned.add(log_frame, weight=2)
 
         self.log_widget = tk.Text(
             log_frame,
-            height=8,
+            height=9,
             wrap=tk.WORD,
             font=("Consolas", 9),
             state=tk.DISABLED,
@@ -275,20 +330,38 @@ class BackupOrganizerApp:
         log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
     def _handle_elevate(self) -> None:
-        if relaunch_as_admin():
+        succeeded, err_msg = relaunch_as_admin()
+        if succeeded:
+            self.root.destroy()
             sys.exit(0)
         messagebox.showwarning(
             APP_TITLE,
-            "Não foi possível obter permissão de Administrador.",
+            err_msg or "Não foi possível obter permissão de Administrador.",
         )
+
+    def _refresh_all_slot_indicators(self) -> None:
+        for slot in BACKUP_SLOTS:
+            self._update_slot_indicator(slot)
 
     def _update_slot_indicator(self, slot: str) -> None:
         raw = self.path_vars[slot].get().strip()
         label = self.status_labels[slot]
-        if raw and os.path.isdir(to_long_path(raw)):
-            label.configure(text="Disponível", style="StatusOk.TLabel")
-        else:
+        if not raw or not os.path.isdir(to_long_path(raw)):
             label.configure(text="Não localizado", style="StatusWarn.TLabel")
+            return
+        try:
+            total_b, _, free_b = query_disk_usage(raw)
+            reserve_b = get_disk_safety_reserve(total_b)
+            used_pct = ((total_b - free_b) / total_b * 100.0) if total_b > 0 else 0.0
+            txt = f"Livre: {format_bytes(free_b)} ({used_pct:.0f}% usado)"
+            if free_b <= reserve_b * 2 or used_pct >= 96.0:
+                label.configure(text=f"HD CHEIO | {txt}", style="StatusFull.TLabel")
+            elif used_pct >= 88.0:
+                label.configure(text=txt, style="StatusTight.TLabel")
+            else:
+                label.configure(text=txt, style="StatusOk.TLabel")
+        except OSError:
+            label.configure(text="Disponível", style="StatusOk.TLabel")
 
     def _browse_slot(self, slot: str) -> None:
         current = self.path_vars[slot].get().strip()
@@ -363,11 +436,13 @@ class BackupOrganizerApp:
         for task in scan.tasks:
             kind_txt = "Pasta" if task.is_dir else "Arquivo"
             num_txt = str(task.machine_number) if task.machine_number is not None else "Sem Nº"
-            action_txt = (
-                "Mesclar (sobrescrever se mais recente)"
-                if task.will_merge
-                else "Mover para disco destino"
-            )
+            size_txt = format_bytes(task.total_source_bytes)
+            if task.from_staging:
+                action_txt = "Concluir manobra pendente -> disco destino"
+            elif task.will_merge:
+                action_txt = "Mesclar (sobrescrever se mais recente)"
+            else:
+                action_txt = "Mover para disco destino"
             self.tree.insert(
                 "",
                 tk.END,
@@ -375,26 +450,83 @@ class BackupOrganizerApp:
                     task.name,
                     kind_txt,
                     num_txt,
+                    size_txt,
                     task.source_slot,
                     task.target_slot,
                     action_txt,
                 ),
             )
 
-    def run_simulation(self) -> ScanSummary | None:
+    def start_scan_async(self, execute_after: bool = False) -> None:
         if self.is_running:
-            return None
+            return
         slot_paths = self._collect_slot_paths()
-        scan = scan_organization_plan(slot_paths)
+        problems = validate_slot_paths(slot_paths)
+        if problems:
+            for err in problems:
+                self._append_log(f"[AVISO] {err}")
+            messagebox.showerror(
+                APP_TITLE,
+                "Corrija os problemas abaixo antes de continuar:\n\n"
+                + "\n".join(problems),
+            )
+            return
+
+        self.is_running = True
+        self.cancel_event.clear()
+        self._set_running_ui_state(True)
+        self.progress_bar.configure(mode="indeterminate")
+        self.progress_bar.start(12)
+        self.progress_text.set("Analisando discos e calculando espaço necessário...")
+        self._append_log("Analisando itens e espaço livre em cada HD...")
+
+        worker = threading.Thread(
+            target=self._scan_worker,
+            args=(slot_paths, execute_after),
+            daemon=True,
+        )
+        worker.start()
+
+    def _scan_worker(self, slot_paths: dict[str, str], execute_after: bool) -> None:
+        try:
+            def on_scan_progress(msg: str) -> None:
+                self.ui_queue.put(("scan_status", msg))
+
+            scan = scan_organization_plan(
+                slot_paths=slot_paths,
+                progress_callback=on_scan_progress,
+                cancel_event=self.cancel_event,
+            )
+            self.ui_queue.put(("scan_done", (slot_paths, scan, execute_after)))
+        except Exception as exc:
+            self.ui_queue.put(("worker_error", str(exc)))
+
+    def _on_scan_finished(
+        self,
+        slot_paths: dict[str, str],
+        scan: ScanSummary,
+        execute_after: bool,
+    ) -> None:
+        self.progress_bar.stop()
+        self.progress_bar.configure(mode="determinate")
+        self.is_running = False
+        self._set_running_ui_state(False)
+        self._refresh_all_slot_indicators()
+
+        if self.cancel_event.is_set():
+            self.progress_text.set("Análise cancelada.")
+            self._append_log("Análise cancelada pelo usuário.")
+            return
+
         if scan.errors:
             for err in scan.errors:
                 self._append_log(f"[AVISO] {err}")
             messagebox.showerror(
                 APP_TITLE,
-                "Corrija os problemas abaixo antes de continuar:\n\n"
+                "Foram encontrados problemas ao ler os discos:\n\n"
                 + "\n".join(scan.errors),
             )
-            return None
+            return
 
         self.last_scan = scan
         self.last_execution = None
@@ -409,21 +541,52 @@ class BackupOrganizerApp:
         )
         self.progress_bar.configure(maximum=max(len(scan.tasks), 1), value=0)
         self.progress_text.set(
-            f"Simulação pronta: {len(scan.tasks)} item(ns) precisam ser organizados."
+            f"Análise pronta: {len(scan.tasks)} item(ns) precisam ser organizados."
         )
         self.btn_export.configure(state=tk.NORMAL)
+
         self._append_log(
             f"Simulação concluída: {scan.already_organized_count} já corretos, "
             f"{move_count} para mover, {merge_count} para mesclar."
         )
-        return scan
+        for slot in BACKUP_SLOTS:
+            fc = scan.disk_forecasts.get(slot)
+            if fc and fc.total_bytes > 0:
+                warn_txt = " [ATENÇÃO: HD FICARÁ NO LIMITE]" if fc.has_final_deficit else ""
+                self._append_log(
+                    f"   • {slot}: Livre atual={format_bytes(fc.free_bytes_now)} | "
+                    f"Saindo=-{format_bytes(fc.outgoing_bytes)} | "
+                    f"Entrando=+{format_bytes(fc.incoming_net_bytes)} | "
+                    f"Livre previsto={format_bytes(fc.projected_free_bytes)}{warn_txt}"
+                )
 
-    def run_execution(self) -> None:
+        if execute_after:
+            self._confirm_and_start_execution(scan, slot_paths)
+
+    def request_execution(self) -> None:
         if self.is_running:
             return
-        scan = self.run_simulation()
-        if scan is None:
-            return
+        if not is_admin():
+            answer = messagebox.askyesnocancel(
+                APP_TITLE,
+                "O aplicativo NÃO está rodando como Administrador.\n\n"
+                "• Clique em SIM para reiniciar agora pedindo permissão de Administrador (Recomendado).\n"
+                "• Clique em NÃO para tentar organizar mesmo sem Administrador.\n"
+                "• Clique em CANCELAR para voltar.",
+            )
+            if answer is None:
+                return
+            if answer is True:
+                self._handle_elevate()
+                return
+
+        self.start_scan_async(execute_after=True)
+
+    def _confirm_and_start_execution(
+        self,
+        scan: ScanSummary,
+        slot_paths: dict[str, str],
+    ) -> None:
         if not scan.tasks:
             messagebox.showinfo(
                 APP_TITLE,
@@ -433,11 +596,36 @@ class BackupOrganizerApp:
 
         merge_count = sum(1 for t in scan.tasks if t.will_merge)
         move_count = len(scan.tasks) - merge_count
+        total_transfer_bytes = sum(t.total_source_bytes for t in scan.tasks)
+
+        deficit_lines = []
+        for slot in BACKUP_SLOTS:
+            fc = scan.disk_forecasts.get(slot)
+            if fc and fc.total_bytes > 0 and fc.has_final_deficit:
+                deficit_lines.append(
+                    f"  • {slot}: saldo final previsto {format_bytes(fc.projected_free_bytes)}"
+                )
+
+        space_note = (
+            "\n\nProteção para HDs cheios ativada:\n"
+            "• O sistema esvaziará primeiro os HDs mais cheios e fará múltiplas rodadas.\n"
+            "• Nenhuma pasta será dividida pela metade se faltar espaço."
+        )
+        if deficit_lines:
+            space_note += (
+                "\n\nATENÇÃO — Os seguintes HDs têm mais backups destinados a eles "
+                "do que sua capacidade livre total (os itens excedentes serão mantidos "
+                "intactos no HD de origem sem corromper nada):\n"
+                + "\n".join(deficit_lines)
+            )
+
         confirmed = messagebox.askyesno(
             APP_TITLE,
-            f"Foram encontrados {len(scan.tasks)} item(ns) fora do disco correto:\n\n"
+            f"Foram encontrados {len(scan.tasks)} item(ns) ({format_bytes(total_transfer_bytes)}) "
+            f"fora do disco correto:\n\n"
             f"  • Mover diretamente: {move_count}\n"
-            f"  • Mesclar pastas/arquivos existentes (mantendo o mais recente): {merge_count}\n\n"
+            f"  • Mesclar mantendo arquivos mais recentes: {merge_count}"
+            f"{space_note}\n\n"
             "Deseja iniciar a organização agora?",
         )
         if not confirmed:
@@ -446,36 +634,45 @@ class BackupOrganizerApp:
         self.is_running = True
         self.cancel_event.clear()
         self._set_running_ui_state(True)
-        self.progress_bar.configure(maximum=len(scan.tasks), value=0)
-        self._append_log("Iniciando organização dos backups...")
+        self.progress_bar.configure(mode="determinate", maximum=len(scan.tasks), value=0)
+        self._append_log("Iniciando transferência inteligente com proteção contra HDs cheios...")
 
         tasks_copy = list(scan.tasks)
+        slots_copy = dict(slot_paths)
         worker = threading.Thread(
             target=self._execution_worker,
-            args=(tasks_copy,),
+            args=(tasks_copy, slots_copy),
             daemon=True,
         )
         worker.start()
 
-    def _execution_worker(self, tasks: list) -> None:
-        def on_progress(current: int, total: int, detail: str) -> None:
-            self.ui_queue.put(("progress", (current, total, detail)))
+    def _execution_worker(
+        self,
+        tasks: list[MoveTask],
+        slot_paths: dict[str, str],
+    ) -> None:
+        try:
+            def on_progress(current: int, total: int, detail: str) -> None:
+                self.ui_queue.put(("progress", (current, total, detail)))
 
-        def on_log(message: str) -> None:
-            self.ui_queue.put(("log", message))
+            def on_log(message: str) -> None:
+                self.ui_queue.put(("log", message))
 
-        summary = execute_organization_plan(
-            tasks=tasks,
-            progress_callback=on_progress,
-            log_callback=on_log,
-            cancel_event=self.cancel_event,
-        )
-        self.ui_queue.put(("done", summary))
+            summary = execute_organization_plan(
+                tasks=tasks,
+                progress_callback=on_progress,
+                log_callback=on_log,
+                cancel_event=self.cancel_event,
+                slot_paths=slot_paths,
+            )
+            self.ui_queue.put(("done", summary))
+        except Exception as exc:
+            self.ui_queue.put(("worker_error", str(exc)))
 
     def cancel_execution(self) -> None:
         if self.is_running:
             self.cancel_event.set()
-            self.progress_text.set("Cancelando após concluir o arquivo atual...")
+            self.progress_text.set("Cancelando de forma segura...")
             self._append_log("Solicitação de cancelamento enviada...")
 
     def _set_running_ui_state(self, running: bool) -> None:
@@ -489,11 +686,16 @@ class BackupOrganizerApp:
             state=tk.DISABLED if running or self.last_scan is None else tk.NORMAL
         )
 
-    def _DrainQueue(self) -> None:
+    def _drain_queue(self) -> None:
         try:
             while True:
                 kind, payload = self.ui_queue.get_nowait()
-                if kind == "progress":
+                if kind == "scan_status":
+                    self.progress_text.set(str(payload))
+                elif kind == "scan_done":
+                    slot_paths, scan, execute_after = payload
+                    self._on_scan_finished(slot_paths, scan, execute_after)
+                elif kind == "progress":
                     current, total, detail = payload
                     self.progress_bar.configure(maximum=max(total, 1), value=current)
                     self.progress_text.set(f"[{current}/{total}] {detail}")
@@ -501,14 +703,29 @@ class BackupOrganizerApp:
                     self._append_log(str(payload))
                 elif kind == "done":
                     self._finish_execution(payload)
+                elif kind == "worker_error":
+                    self._handle_worker_error(str(payload))
         except queue.Empty:
             pass
-        self.root.after(80, self._DrainQueue)
+        self.root.after(80, self._drain_queue)
+
+    def _handle_worker_error(self, error_text: str) -> None:
+        self.progress_bar.stop()
+        self.progress_bar.configure(mode="determinate")
+        self.is_running = False
+        self._set_running_ui_state(False)
+        self.progress_text.set("Operação interrompida por erro.")
+        self._append_log(f"[ERRO CRÍTICO] {error_text}")
+        messagebox.showerror(
+            APP_TITLE,
+            f"Ocorreu um erro durante a operação:\n\n{error_text}",
+        )
 
     def _finish_execution(self, exec_summary: ExecutionSummary) -> None:
         self.is_running = False
         self.last_execution = exec_summary
         self._set_running_ui_state(False)
+        self._refresh_all_slot_indicators()
 
         report_path = ""
         if self.last_scan is not None:
@@ -526,17 +743,20 @@ class BackupOrganizerApp:
         status_word = "Cancelado" if exec_summary.cancelled else "Finalizado"
         self.progress_text.set(
             f"{status_word} — Sucesso: {exec_summary.total_succeeded} | "
+            f"Protegidos (HD cheio): {exec_summary.total_skipped_full_disk} | "
             f"Com erros: {exec_summary.total_with_errors}"
         )
         self.summary_var.set(
             f"Movidos: {exec_summary.total_moved_files} | "
             f"Atualizados: {exec_summary.total_overwritten_files} | "
-            f"Mantidos: {exec_summary.total_kept_dest_files}"
+            f"HD cheio: {exec_summary.total_skipped_full_disk}"
         )
 
         msg = (
             f"Processo {status_word.lower()}!\n\n"
-            f"• Backups processados com sucesso: {exec_summary.total_succeeded}\n"
+            f"• Backups organizados com sucesso: {exec_summary.total_succeeded}\n"
+            f"• Mantidos intactos na origem (HD destino cheio): {exec_summary.total_skipped_full_disk}\n"
+            f"• Manobras automáticas entre HDs cheios: {exec_summary.staging_maneuvers}\n"
             f"• Backups com erro: {exec_summary.total_with_errors}\n"
             f"• Arquivos movidos: {exec_summary.total_moved_files}\n"
             f"• Arquivos sobrescritos (mais novos): {exec_summary.total_overwritten_files}\n"
@@ -545,7 +765,7 @@ class BackupOrganizerApp:
         if report_path:
             msg += f"\n\nRelatório salvo em:\n{report_path}"
 
-        if exec_summary.total_with_errors > 0:
+        if exec_summary.total_with_errors > 0 or exec_summary.total_skipped_full_disk > 0:
             messagebox.showwarning(APP_TITLE, msg)
         else:
             messagebox.showinfo(APP_TITLE, msg)
@@ -579,8 +799,8 @@ class BackupOrganizerApp:
         self.log_widget.configure(state=tk.DISABLED)
 
 
-def run_gui() -> None:
+def run_gui(startup_admin_notice: str = "") -> None:
     enable_high_dpi()
     root = tk.Tk()
-    BackupOrganizerApp(root)
+    BackupOrganizerApp(root, startup_admin_notice=startup_admin_notice)
     root.mainloop()

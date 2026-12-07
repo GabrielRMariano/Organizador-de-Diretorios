@@ -16,5 +16,7 @@ dist/
 .vscode/
 
 *.part_orgtmp
+.organiza_staging_temp/
 relatorio_organizacao_*.txt
+organiza_backups_erro.log
 *.log

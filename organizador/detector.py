@@ -1,4 +1,5 @@
 import ctypes
+from ctypes import wintypes
 import os
 import re
 import winreg
@@ -21,39 +22,64 @@ def match_backup_slot(text: str) -> str | None:
 
 
 def get_volume_label(drive_root: str) -> str:
-    volume_name_buffer = ctypes.create_unicode_buffer(261)
-    fs_name_buffer = ctypes.create_unicode_buffer(261)
-    serial_number = ctypes.c_ulong(0)
-    max_component_len = ctypes.c_ulong(0)
-    file_system_flags = ctypes.c_ulong(0)
-    success = ctypes.windll.kernel32.GetVolumeInformationW(
-        ctypes.c_wchar_p(drive_root),
-        volume_name_buffer,
-        ctypes.sizeof(volume_name_buffer),
-        ctypes.byref(serial_number),
-        ctypes.byref(max_component_len),
-        ctypes.byref(file_system_flags),
-        fs_name_buffer,
-        ctypes.sizeof(fs_name_buffer),
-    )
-    if success:
-        return volume_name_buffer.value.strip()
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetVolumeInformationW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+        ]
+        kernel32.GetVolumeInformationW.restype = wintypes.BOOL
+        volume_name_buffer = ctypes.create_unicode_buffer(261)
+        fs_name_buffer = ctypes.create_unicode_buffer(261)
+        serial_number = wintypes.DWORD(0)
+        max_component_len = wintypes.DWORD(0)
+        file_system_flags = wintypes.DWORD(0)
+        success = bool(
+            kernel32.GetVolumeInformationW(
+                drive_root,
+                volume_name_buffer,
+                len(volume_name_buffer),
+                ctypes.byref(serial_number),
+                ctypes.byref(max_component_len),
+                ctypes.byref(file_system_flags),
+                fs_name_buffer,
+                len(fs_name_buffer),
+            )
+        )
+        if success:
+            return volume_name_buffer.value.strip()
+    except Exception:
+        return ""
     return ""
 
 
 def list_mounted_drives() -> list[tuple[str, str]]:
     drives: list[tuple[str, str]] = []
     try:
-        bitmask = ctypes.windll.kernel32.GetLogicalDrives()
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetLogicalDrives.argtypes = []
+        kernel32.GetLogicalDrives.restype = wintypes.DWORD
+        bitmask = int(kernel32.GetLogicalDrives())
     except Exception:
         return drives
     for letter_offset in range(26):
         if bitmask & (1 << letter_offset):
             drive_letter = chr(ord("A") + letter_offset)
+            if drive_letter in ("A", "B"):
+                continue
             drive_root = f"{drive_letter}:\\"
-            if os.path.isdir(drive_root):
-                label = get_volume_label(drive_root)
-                drives.append((drive_root, label))
+            try:
+                if os.path.isdir(drive_root):
+                    label = get_volume_label(drive_root)
+                    drives.append((drive_root, label))
+            except OSError:
+                continue
     return drives
 
 
@@ -76,8 +102,11 @@ def detect_from_local_shares() -> dict[str, str]:
                     for entry in share_values:
                         if isinstance(entry, str) and entry.lower().startswith("path="):
                             candidate_path = entry.split("=", 1)[1].strip()
-                            if candidate_path and os.path.isdir(candidate_path):
-                                found[slot] = os.path.abspath(candidate_path)
+                            try:
+                                if candidate_path and os.path.isdir(candidate_path):
+                                    found[slot] = os.path.abspath(candidate_path)
+                            except OSError:
+                                pass
                             break
     except OSError:
         return found

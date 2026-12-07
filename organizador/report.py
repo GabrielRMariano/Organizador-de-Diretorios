@@ -1,7 +1,7 @@
 from datetime import datetime
 import os
 import sys
-from organizador.config import BACKUP_SLOTS
+from organizador.config import BACKUP_SLOTS, format_bytes
 from organizador.mover import ExecutionSummary, ScanSummary
 
 
@@ -20,12 +20,26 @@ def format_report_text(
     lines = [
         "RELATÓRIO DE ORGANIZAÇÃO DE BACKUPS",
         f"Data/Hora: {timestamp}",
-        "=" * 70,
+        "=" * 76,
         "",
-        "DISCOS CONFIGURADOS:",
+        "DISCOS E PREVISÃO DE ESPAÇO:",
     ]
     for slot in BACKUP_SLOTS:
-        lines.append(f"  - {slot}: {slot_paths.get(slot, '')}")
+        path = slot_paths.get(slot, "")
+        forecast = scan_summary.disk_forecasts.get(slot)
+        if forecast and forecast.total_bytes > 0:
+            deficit_tag = " [ALERTA: ESPAÇO INSUFICIENTE]" if forecast.has_final_deficit else ""
+            lines.append(
+                f"  - {slot}: {path} | "
+                f"Livre atual: {format_bytes(forecast.free_bytes_now)} "
+                f"({forecast.used_percent_now:.1f}% usado) | "
+                f"Saindo: -{format_bytes(forecast.outgoing_bytes)} | "
+                f"Entrando: +{format_bytes(forecast.incoming_net_bytes)} | "
+                f"Livre final previsto: {format_bytes(forecast.projected_free_bytes)}"
+                f"{deficit_tag}"
+            )
+        else:
+            lines.append(f"  - {slot}: {path}")
 
     lines.extend(
         [
@@ -48,7 +62,7 @@ def format_report_text(
             mode = "MESCLAR" if task.will_merge else "MOVER"
             num_txt = str(task.machine_number) if task.machine_number is not None else "S/N"
             lines.append(
-                f"  [{mode}] {task.name} (Máq: {num_txt}) | "
+                f"  [{mode}] {task.name} (Máq: {num_txt}, Tam: {format_bytes(task.total_source_bytes)}) | "
                 f"{task.source_slot} -> {task.target_slot}"
             )
     else:
@@ -58,6 +72,8 @@ def format_report_text(
                 "RESUMO DA EXECUÇÃO:",
                 f"  - Cancelado pelo usuário: {'Sim' if execution_summary.cancelled else 'Não'}",
                 f"  - Itens concluídos com sucesso: {execution_summary.total_succeeded}",
+                f"  - Itens mantidos na origem por HD destino cheio: {execution_summary.total_skipped_full_disk}",
+                f"  - Manobras automáticas entre HDs cheios: {execution_summary.staging_maneuvers}",
                 f"  - Itens com erros: {execution_summary.total_with_errors}",
                 f"  - Arquivos movidos: {execution_summary.total_moved_files}",
                 f"  - Arquivos sobrescritos (mais recentes): {execution_summary.total_overwritten_files}",
@@ -68,11 +84,14 @@ def format_report_text(
         )
         for res in execution_summary.results:
             lines.append(
-                f"  [{res.action_taken.upper()}] {res.task.name} | "
+                f"  [{res.action_taken.upper()}] {res.task.name} "
+                f"({format_bytes(res.task.total_source_bytes)}) | "
                 f"{res.task.source_slot} -> {res.task.target_slot} | "
                 f"movidos={res.moved_files}, atualizados={res.overwritten_newer_files}, "
                 f"mantidos={res.kept_newer_dest_files}"
             )
+            if res.status_note:
+                lines.append(f"      NOTA: {res.status_note}")
             for err in res.errors:
                 lines.append(f"      ERRO: {err}")
 
