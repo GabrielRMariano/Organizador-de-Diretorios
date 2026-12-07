@@ -3,12 +3,24 @@ import os
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import traceback
 from organizador.admin import is_admin, relaunch_as_admin
-from organizador.config import APP_TITLE, BACKUP_SLOTS, SLOT_DESCRIPTIONS, format_bytes
+from organizador.config import (
+    APP_TITLE,
+    BACKUP_SLOTS,
+    SLOT_DESCRIPTIONS,
+    format_bytes,
+    format_duration,
+)
 from organizador.detector import detect_backup_disks, list_mounted_drives, match_backup_slot
+from organizador.estimator import (
+    DiskBenchmarkResult,
+    benchmark_configured_disks,
+    estimate_plan_duration,
+)
 from organizador.mover import (
     ExecutionSummary,
     MoveTask,
@@ -42,6 +54,10 @@ class BackupOrganizerApp:
         self.path_vars: dict[str, tk.StringVar] = {
             slot: tk.StringVar() for slot in BACKUP_SLOTS
         }
+        self.slot_desc_vars: dict[str, tk.StringVar] = {
+            slot: tk.StringVar(value=f"({SLOT_DESCRIPTIONS[slot]})")
+            for slot in BACKUP_SLOTS
+        }
         self.status_labels: dict[str, ttk.Label] = {}
         self.ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self.cancel_event = threading.Event()
@@ -50,6 +66,9 @@ class BackupOrganizerApp:
         self.last_scan: ScanSummary | None = None
         self.last_execution: ExecutionSummary | None = None
         self.last_slot_paths: dict[str, str] = {}
+        self.measured_speed_mb_s: float | None = None
+        self.active_transfer_start: float | None = None
+        self.using_byte_progress = False
 
         self._configure_styles()
         self._build_layout()
@@ -114,6 +133,8 @@ class BackupOrganizerApp:
         style.configure("StatusWarn.TLabel", foreground="darkorange3", font=("Segoe UI", 9, "bold"))
         style.configure("AdminOk.TLabel", foreground="forestgreen", font=("Segoe UI", 9, "bold"))
         style.configure("AdminWarn.TLabel", foreground="firebrick", font=("Segoe UI", 9, "bold"))
+        style.configure("MetricTitle.TLabel", font=("Segoe UI", 8))
+        style.configure("MetricValue.TLabel", font=("Segoe UI", 10, "bold"))
         style.configure("Action.TButton", font=("Segoe UI", 10, "bold"), padding=(12, 6))
         style.configure("Treeview", rowheight=25, font=("Segoe UI", 9))
         style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
@@ -137,8 +158,8 @@ class BackupOrganizerApp:
         ttk.Label(
             title_box,
             text=(
-                "Backup 01: 1-250  |  Backup 02: 251-500  |  Backup 03: 501-750  |  "
-                "Backup 04: 751-1000  |  Backup 05: Outros / Não numerados"
+                "Divisão proporcional à capacidade em GB dos 5 HDs (ordem crescente 1 a 1000 "
+                "entre Backup 01..05  |  Não numerados no Backup 05)"
             ),
             style="SubHeader.TLabel",
         ).pack(anchor=tk.W, pady=(2, 0))
@@ -178,8 +199,9 @@ class BackupOrganizerApp:
             )
             ttk.Label(
                 disks_group,
-                text=f"({SLOT_DESCRIPTIONS[slot]})",
+                textvariable=self.slot_desc_vars[slot],
                 style="SlotDesc.TLabel",
+                width=36,
             ).grid(row=row_idx, column=1, sticky=tk.W, padx=(0, 10), pady=3)
 
             entry = ttk.Entry(disks_group, textvariable=self.path_vars[slot])
@@ -238,6 +260,13 @@ class BackupOrganizerApp:
         )
         self.btn_execute.pack(side=tk.LEFT, padx=(0, 8))
 
+        self.btn_benchmark = ttk.Button(
+            controls_frame,
+            text="Medir Velocidade / Tempo",
+            command=self.run_disk_benchmark_async,
+        )
+        self.btn_benchmark.pack(side=tk.LEFT, padx=(0, 8))
+
         self.btn_cancel = ttk.Button(
             controls_frame,
             text="Cancelar",
@@ -260,6 +289,32 @@ class BackupOrganizerApp:
             textvariable=self.summary_var,
             font=("Segoe UI", 9, "bold"),
         ).pack(side=tk.RIGHT)
+
+        timing_group = ttk.LabelFrame(
+            container,
+            text="Ferramenta de Tempo Esperado e Velocidade",
+            padding=(10, 6),
+        )
+        timing_group.pack(fill=tk.X, pady=(0, 8))
+        for col_idx in range(4):
+            timing_group.columnconfigure(col_idx, weight=1)
+
+        self.expected_total_var = tk.StringVar(value="Simule para calcular")
+        self.elapsed_time_var = tk.StringVar(value="0s")
+        self.remaining_time_var = tk.StringVar(value="—")
+        self.live_speed_var = tk.StringVar(value="—")
+
+        metrics = (
+            ("Tempo Esperado Total:", self.expected_total_var),
+            ("Tempo Decorrido:", self.elapsed_time_var),
+            ("Tempo Restante (ETA):", self.remaining_time_var),
+            ("Velocidade / Volume:", self.live_speed_var),
+        )
+        for col_idx, (caption, var) in enumerate(metrics):
+            cell = ttk.Frame(timing_group)
+            cell.grid(row=0, column=col_idx, sticky=tk.W, padx=(0, 12))
+            ttk.Label(cell, text=caption, style="MetricTitle.TLabel").pack(anchor=tk.W)
+            ttk.Label(cell, textvariable=var, style="MetricValue.TLabel").pack(anchor=tk.W)
 
         progress_frame = ttk.Frame(container)
         progress_frame.pack(fill=tk.X, pady=(0, 10))
@@ -531,7 +586,14 @@ class BackupOrganizerApp:
         self.last_scan = scan
         self.last_execution = None
         self.last_slot_paths = slot_paths
+        for slot in BACKUP_SLOTS:
+            range_label = scan.slot_ranges.get(slot, SLOT_DESCRIPTIONS[slot])
+            assigned_b = scan.slot_assigned_bytes.get(slot, 0)
+            self.slot_desc_vars[slot].set(
+                f"({range_label} | {format_bytes(assigned_b)})"
+            )
         self._populate_preview_table(scan)
+        self._refresh_time_estimate_display()
 
         merge_count = sum(1 for t in scan.tasks if t.will_merge)
         move_count = len(scan.tasks) - merge_count
@@ -540,21 +602,32 @@ class BackupOrganizerApp:
             f"Mover: {move_count} | Mesclar: {merge_count}"
         )
         self.progress_bar.configure(maximum=max(len(scan.tasks), 1), value=0)
+        time_est = estimate_plan_duration(scan, slot_paths, self.measured_speed_mb_s)
+        est_label = (
+            f"~{format_duration(time_est.estimated_seconds)}"
+            if scan.tasks
+            else "0s"
+        )
         self.progress_text.set(
-            f"Análise pronta: {len(scan.tasks)} item(ns) precisam ser organizados."
+            f"Análise pronta: {len(scan.tasks)} item(ns) | Tempo esperado: {est_label}"
         )
         self.btn_export.configure(state=tk.NORMAL)
 
         self._append_log(
             f"Simulação concluída: {scan.already_organized_count} já corretos, "
-            f"{move_count} para mover, {merge_count} para mesclar."
+            f"{move_count} para mover, {merge_count} para mesclar | "
+            f"Volume de cópia: {format_bytes(time_est.total_bytes_to_copy)} "
+            f"({time_est.total_files} arquivos) | Tempo esperado: {est_label}."
         )
         for slot in BACKUP_SLOTS:
             fc = scan.disk_forecasts.get(slot)
+            range_txt = scan.slot_ranges.get(slot, "")
+            assigned_txt = format_bytes(scan.slot_assigned_bytes.get(slot, 0))
             if fc and fc.total_bytes > 0:
                 warn_txt = " [ATENÇÃO: HD FICARÁ NO LIMITE]" if fc.has_final_deficit else ""
                 self._append_log(
-                    f"   • {slot}: Livre atual={format_bytes(fc.free_bytes_now)} | "
+                    f"   • {slot} [{range_txt} | Peso final={assigned_txt}]: "
+                    f"Livre atual={format_bytes(fc.free_bytes_now)} | "
                     f"Saindo=-{format_bytes(fc.outgoing_bytes)} | "
                     f"Entrando=+{format_bytes(fc.incoming_net_bytes)} | "
                     f"Livre previsto={format_bytes(fc.projected_free_bytes)}{warn_txt}"
@@ -597,6 +670,12 @@ class BackupOrganizerApp:
         merge_count = sum(1 for t in scan.tasks if t.will_merge)
         move_count = len(scan.tasks) - merge_count
         total_transfer_bytes = sum(t.total_source_bytes for t in scan.tasks)
+        time_est = estimate_plan_duration(scan, slot_paths, self.measured_speed_mb_s)
+        speed_basis = (
+            f"velocidade medida {time_est.reference_speed_mb_s:.0f} MB/s"
+            if time_est.used_measured_speed
+            else f"estimativa padrão {time_est.reference_speed_mb_s:.0f} MB/s"
+        )
 
         deficit_lines = []
         for slot in BACKUP_SLOTS:
@@ -606,8 +685,15 @@ class BackupOrganizerApp:
                     f"  • {slot}: saldo final previsto {format_bytes(fc.projected_free_bytes)}"
                 )
 
+        range_summary_lines = [
+            f"  • {slot}: {scan.slot_ranges.get(slot, '')} "
+            f"({format_bytes(scan.slot_assigned_bytes.get(slot, 0))})"
+            for slot in BACKUP_SLOTS
+        ]
         space_note = (
-            "\n\nProteção para HDs cheios ativada:\n"
+            "\n\nDivisão proporcional calculada (ordem crescente):\n"
+            + "\n".join(range_summary_lines)
+            + "\n\nProteção para HDs cheios ativada:\n"
             "• O sistema esvaziará primeiro os HDs mais cheios e fará múltiplas rodadas.\n"
             "• Nenhuma pasta será dividida pela metade se faltar espaço."
         )
@@ -624,7 +710,8 @@ class BackupOrganizerApp:
             f"Foram encontrados {len(scan.tasks)} item(ns) ({format_bytes(total_transfer_bytes)}) "
             f"fora do disco correto:\n\n"
             f"  • Mover diretamente: {move_count}\n"
-            f"  • Mesclar mantendo arquivos mais recentes: {merge_count}"
+            f"  • Mesclar mantendo arquivos mais recentes: {merge_count}\n"
+            f"  • Tempo esperado estimado: ~{format_duration(time_est.estimated_seconds)} ({speed_basis})"
             f"{space_note}\n\n"
             "Deseja iniciar a organização agora?",
         )
@@ -633,8 +720,14 @@ class BackupOrganizerApp:
 
         self.is_running = True
         self.cancel_event.clear()
+        self.active_transfer_start = time.perf_counter()
+        self.using_byte_progress = time_est.total_bytes_to_copy > 0
+        self.elapsed_time_var.set("0s")
+        self.remaining_time_var.set(f"~{format_duration(time_est.estimated_seconds)}")
+        self.live_speed_var.set(f"0.0 MB/s  |  0 B / {format_bytes(time_est.total_bytes_to_copy)}")
         self._set_running_ui_state(True)
-        self.progress_bar.configure(mode="determinate", maximum=len(scan.tasks), value=0)
+        max_bar = 1000 if self.using_byte_progress else max(len(scan.tasks), 1)
+        self.progress_bar.configure(mode="determinate", maximum=max_bar, value=0)
         self._append_log("Iniciando transferência inteligente com proteção contra HDs cheios...")
 
         tasks_copy = list(scan.tasks)
@@ -658,12 +751,24 @@ class BackupOrganizerApp:
             def on_log(message: str) -> None:
                 self.ui_queue.put(("log", message))
 
+            def on_timing(
+                done_bytes: int,
+                expected_bytes: int,
+                speed_mb_s: float,
+                elapsed_s: float,
+                eta_s: float | None,
+            ) -> None:
+                self.ui_queue.put(
+                    ("timing", (done_bytes, expected_bytes, speed_mb_s, elapsed_s, eta_s))
+                )
+
             summary = execute_organization_plan(
                 tasks=tasks,
                 progress_callback=on_progress,
                 log_callback=on_log,
                 cancel_event=self.cancel_event,
                 slot_paths=slot_paths,
+                timing_callback=on_timing,
             )
             self.ui_queue.put(("done", summary))
         except Exception as exc:
@@ -675,10 +780,102 @@ class BackupOrganizerApp:
             self.progress_text.set("Cancelando de forma segura...")
             self._append_log("Solicitação de cancelamento enviada...")
 
+    def _refresh_time_estimate_display(self) -> None:
+        if self.last_scan is None:
+            if self.measured_speed_mb_s is not None:
+                self.expected_total_var.set(
+                    f"Simule para calcular ({self.measured_speed_mb_s:.0f} MB/s)"
+                )
+            else:
+                self.expected_total_var.set("Simule para calcular")
+            return
+        if not self.last_scan.tasks:
+            self.expected_total_var.set("0s (já organizado)")
+            self.remaining_time_var.set("0s")
+            self.live_speed_var.set("0 B para copiar")
+            return
+        est = estimate_plan_duration(
+            self.last_scan,
+            self.last_slot_paths,
+            self.measured_speed_mb_s,
+        )
+        tag = (
+            f"medido {est.reference_speed_mb_s:.0f} MB/s"
+            if est.used_measured_speed
+            else f"est. {est.reference_speed_mb_s:.0f} MB/s"
+        )
+        self.expected_total_var.set(f"~{format_duration(est.estimated_seconds)} ({tag})")
+        self.remaining_time_var.set(f"~{format_duration(est.estimated_seconds)}")
+        self.live_speed_var.set(
+            f"Volume a copiar: {format_bytes(est.total_bytes_to_copy)} ({est.total_files} arq.)"
+        )
+
+    def run_disk_benchmark_async(self) -> None:
+        if self.is_running:
+            return
+        slot_paths = self._collect_slot_paths()
+        self.is_running = True
+        self._set_running_ui_state(True)
+        self.progress_bar.configure(mode="indeterminate")
+        self.progress_bar.start(12)
+        self.progress_text.set("Medindo velocidade real de gravação entre os HDs...")
+        self._append_log("Executando teste rápido de velocidade física entre os discos...")
+
+        worker = threading.Thread(
+            target=self._benchmark_worker,
+            args=(slot_paths,),
+            daemon=True,
+        )
+        worker.start()
+
+    def _benchmark_worker(self, slot_paths: dict[str, str]) -> None:
+        try:
+            bench = benchmark_configured_disks(slot_paths, sample_mb=16)
+            self.ui_queue.put(("benchmark_done", bench))
+        except Exception as exc:
+            self.ui_queue.put(("worker_error", str(exc)))
+
+    def _on_benchmark_finished(self, bench: DiskBenchmarkResult) -> None:
+        self.progress_bar.stop()
+        self.progress_bar.configure(mode="determinate", value=0)
+        self.is_running = False
+        self._set_running_ui_state(False)
+        self.measured_speed_mb_s = bench.measured_mb_s
+        self._refresh_time_estimate_display()
+        self.progress_text.set(
+            f"Velocidade real medida ({bench.source_slot} -> {bench.target_slot}): "
+            f"{bench.measured_mb_s:.1f} MB/s"
+        )
+        self._append_log(
+            f"[VELOCIDADE DOS HDs] Teste real {bench.source_slot} -> {bench.target_slot} "
+            f"({bench.sample_mb} MB sem cache): {bench.measured_mb_s:.1f} MB/s."
+        )
+        if self.last_scan is not None and self.last_scan.tasks:
+            est = estimate_plan_duration(
+                self.last_scan,
+                self.last_slot_paths,
+                self.measured_speed_mb_s,
+            )
+            messagebox.showinfo(
+                APP_TITLE,
+                f"Velocidade medida entre {bench.source_slot} e {bench.target_slot}:\n"
+                f"  • {bench.measured_mb_s:.1f} MB/s\n\n"
+                f"Novo tempo esperado para organizar os {len(self.last_scan.tasks)} item(ns):\n"
+                f"  • ~{format_duration(est.estimated_seconds)}",
+            )
+        else:
+            messagebox.showinfo(
+                APP_TITLE,
+                f"Velocidade medida entre {bench.source_slot} e {bench.target_slot}:\n"
+                f"  • {bench.measured_mb_s:.1f} MB/s\n\n"
+                "Clique em '1. Simular Organização' para calcular o tempo esperado total.",
+            )
+
     def _set_running_ui_state(self, running: bool) -> None:
         normal_or_disabled = tk.DISABLED if running else tk.NORMAL
         self.btn_simulate.configure(state=normal_or_disabled)
         self.btn_execute.configure(state=normal_or_disabled)
+        self.btn_benchmark.configure(state=normal_or_disabled)
         self.btn_detect.configure(state=normal_or_disabled)
         self.btn_parent_folder.configure(state=normal_or_disabled)
         self.btn_cancel.configure(state=tk.NORMAL if running else tk.DISABLED)
@@ -689,6 +886,7 @@ class BackupOrganizerApp:
     def _drain_queue(self) -> None:
         latest_scan_status: str | None = None
         latest_progress: tuple[int, int, str] | None = None
+        latest_timing: tuple[int, int, float, float, float | None] | None = None
         batched_logs: list[str] = []
         terminal_events: list[tuple[str, object]] = []
 
@@ -699,6 +897,8 @@ class BackupOrganizerApp:
                     latest_scan_status = str(payload)
                 elif kind == "progress":
                     latest_progress = payload
+                elif kind == "timing":
+                    latest_timing = payload
                 elif kind == "log":
                     batched_logs.append(str(payload))
                 else:
@@ -706,12 +906,38 @@ class BackupOrganizerApp:
         except queue.Empty:
             pass
 
+        if self.is_running and self.active_transfer_start is not None:
+            live_elapsed = time.perf_counter() - self.active_transfer_start
+            self.elapsed_time_var.set(format_duration(live_elapsed))
+
         if latest_scan_status is not None:
             self.progress_text.set(latest_scan_status)
+
+        if latest_timing is not None:
+            done_b, exp_b, mb_s, elapsed_s, eta_s = latest_timing
+            self.elapsed_time_var.set(format_duration(elapsed_s))
+            self.remaining_time_var.set(
+                f"~{format_duration(eta_s)}" if eta_s is not None else "Calculando..."
+            )
+            if exp_b > 0:
+                pct = min(100.0, (done_b / exp_b) * 100.0)
+                self.live_speed_var.set(
+                    f"{mb_s:.1f} MB/s  |  {format_bytes(done_b)} / {format_bytes(exp_b)} ({pct:.1f}%)"
+                )
+                if self.using_byte_progress:
+                    self.progress_bar.configure(
+                        maximum=1000,
+                        value=min(1000, int(round(pct * 10.0))),
+                    )
+            else:
+                self.live_speed_var.set(f"{mb_s:.1f} MB/s")
+
         if latest_progress is not None:
             current, total, detail = latest_progress
-            self.progress_bar.configure(maximum=max(total, 1), value=current)
+            if not self.using_byte_progress:
+                self.progress_bar.configure(maximum=max(total, 1), value=current)
             self.progress_text.set(f"[{current}/{total}] {detail}")
+
         if batched_logs:
             self._append_log("\n".join(batched_logs))
 
@@ -719,6 +945,8 @@ class BackupOrganizerApp:
             if kind == "scan_done":
                 slot_paths, scan, execute_after = payload
                 self._on_scan_finished(slot_paths, scan, execute_after)
+            elif kind == "benchmark_done":
+                self._on_benchmark_finished(payload)
             elif kind == "done":
                 self._finish_execution(payload)
             elif kind == "worker_error":
@@ -730,6 +958,8 @@ class BackupOrganizerApp:
         self.progress_bar.stop()
         self.progress_bar.configure(mode="determinate")
         self.is_running = False
+        self.active_transfer_start = None
+        self.using_byte_progress = False
         self._set_running_ui_state(False)
         self.progress_text.set("Operação interrompida por erro.")
         self._append_log(f"[ERRO CRÍTICO] {error_text}")
@@ -740,7 +970,13 @@ class BackupOrganizerApp:
 
     def _finish_execution(self, exec_summary: ExecutionSummary) -> None:
         self.is_running = False
+        self.active_transfer_start = None
         self.last_execution = exec_summary
+        self.elapsed_time_var.set(format_duration(exec_summary.elapsed_seconds))
+        self.remaining_time_var.set("Cancelado" if exec_summary.cancelled else "Concluído (0s)")
+        if not exec_summary.cancelled and self.using_byte_progress:
+            self.progress_bar.configure(maximum=1000, value=1000)
+        self.using_byte_progress = False
         self._set_running_ui_state(False)
         self._refresh_all_slot_indicators()
 
@@ -751,6 +987,7 @@ class BackupOrganizerApp:
                     self.last_slot_paths,
                     self.last_scan,
                     exec_summary,
+                    self.measured_speed_mb_s,
                 )
                 report_path = save_report_file(report_content)
                 self._append_log(f"Relatório salvo automaticamente em: {report_path}")
@@ -764,13 +1001,14 @@ class BackupOrganizerApp:
         )
         status_word = "Cancelado" if exec_summary.cancelled else "Finalizado"
         self.progress_text.set(
-            f"{status_word}{speed_info} — Sucesso: {exec_summary.total_succeeded} | "
+            f"{status_word} em {format_duration(exec_summary.elapsed_seconds)}{speed_info} — "
+            f"Sucesso: {exec_summary.total_succeeded} | "
             f"Protegidos (HD cheio): {exec_summary.total_skipped_full_disk} | "
             f"Com erros: {exec_summary.total_with_errors}"
         )
         self.summary_var.set(
+            f"Tempo: {format_duration(exec_summary.elapsed_seconds)} | "
             f"Movidos: {exec_summary.total_moved_files} | "
-            f"Atualizados: {exec_summary.total_overwritten_files} | "
             f"HD cheio: {exec_summary.total_skipped_full_disk}{speed_info}"
         )
 
@@ -782,6 +1020,7 @@ class BackupOrganizerApp:
         )
         msg = (
             f"Processo {status_word.lower()}!\n\n"
+            f"• Tempo total decorrido: {format_duration(exec_summary.elapsed_seconds)}\n"
             f"• Backups organizados com sucesso: {exec_summary.total_succeeded}\n"
             f"• Mantidos intactos na origem (HD destino cheio): {exec_summary.total_skipped_full_disk}\n"
             f"• Manobras automáticas entre HDs cheios: {exec_summary.staging_maneuvers}\n"
@@ -815,6 +1054,7 @@ class BackupOrganizerApp:
                 self.last_slot_paths,
                 self.last_scan,
                 self.last_execution,
+                self.measured_speed_mb_s,
             )
             save_report_file(text, chosen)
             messagebox.showinfo(APP_TITLE, f"Relatório salvo com sucesso em:\n{chosen}")

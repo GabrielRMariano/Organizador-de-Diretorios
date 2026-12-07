@@ -1,18 +1,22 @@
 # Organizador de Backups por Disco
 
-Aplicação em Python com interface gráfica para Windows criada para organizar automaticamente pastas e arquivos compactados de backup entre os discos correspondentes à numeração das máquinas.
+Aplicação em Python com interface gráfica para Windows criada para distribuir e organizar automaticamente pastas e arquivos compactados de backup em **ordem crescente de numeração (`1` a `1000`) proporcionalmente à capacidade/espaço disponível em GB dos 5 HDs**, equilibrando o peso real para nenhum disco lotar.
 
 ---
 
-## Regras de Organização
+## Regras de Organização Proporcional (`1` a `1000`)
 
-| Disco / Destino | Faixa de Máquinas | Exemplos |
+Em vez de usar faixas estáticas que poderiam lotar um HD e deixar outro vazio, o balanceador (`balancer.py`) mede o tamanho real em GB de todos os backups e o orçamento livre real de cada um dos 5 HDs, calculando automaticamente os pontos de corte contíguos em ordem crescente:
+
+| Disco / Destino | Critério de Distribuição (Ordem Crescente) | Exemplos |
 | :--- | :--- | :--- |
-| **Backup 01** | `1` a `250` | `Backup - 0021`, `Backup - 0179`, `Backup - 0058.rar` |
-| **Backup 02** | `251` a `500` | `Backup - 0261`, `Backup 0480` |
-| **Backup 03** | `501` a `750` | `0737`, `backup - 0679`, `Backup - 0590 Setor Administrativo` |
-| **Backup 04** | `751` a `1000` | `Backup - 0775`, `Backup - 0845`, `Backup - 0980 (RECEPCAO)` |
-| **Backup 05** | Sem número ou fora de `1–1000` | `Backup - Servidor`, `Notebook_Visitante`, `Backup - LAB-01` |
+| **Backup 01** | `1ª faixa proporcional` (início de `1..1000`, proporcional ao GB do HD 01) | `Backup - 0021`, `Backup - 0058.rar` |
+| **Backup 02** | `2ª faixa proporcional` (sequência crescente proporcional ao GB do HD 02) | `Backup - 0261`, `Backup 0318` |
+| **Backup 03** | `3ª faixa proporcional` (sequência crescente proporcional ao GB do HD 03) | `Backup - 0480`, `Backup - 0590 Setor Administrativo` |
+| **Backup 04** | `4ª faixa proporcional` (sequência crescente proporcional ao GB do HD 04) | `0737`, `backup - 0679`, `Backup - 0775` |
+| **Backup 05** | `5ª faixa proporcional` (final até `1000`) **+ Não numerados / fora de `1–1000`** | `Backup - 0980 (RECEPCAO)`, `Backup - Servidor`, `Backup - LAB-01` |
+
+> O peso já ocupado pelos backups **não numerados** no **Backup 05** é descontado automaticamente no cálculo proporcional para que todos os 5 HDs terminem com percentual de ocupação equilibrado. Após clicar em **1. Simular Organização**, a tela e o relatório `.txt` mostram exatamente qual faixa numérica (`Máquinas X a Y`) ficou atribuída a cada HD.
 
 ---
 
@@ -40,6 +44,10 @@ Aplicação em Python com interface gráfica para Windows criada para organizar 
   - **Transferência Paralela entre Pares de HDs Independentes**: quando há transferências entre discos distintos que não colidem (ex.: `Backup 02 -> Backup 01` ao mesmo tempo que `Backup 04 -> Backup 03`), transfere em paralelo dobrando a taxa total sem causar disputa de agulha no mesmo HD.
   - **Pipeline para Milhares de Arquivos Pequenos (`< 512 KB`) + Varredura Paralela**: varre os 5 HDs simultaneamente usando metadados em cache do `os.scandir` (`DirEntry`) e agrupa arquivos pequenos em lotes concorrentes, mantendo arquivos maiores sequenciais e exibindo a velocidade real em **`MB/s`**.
   - Suporte nativo a caminhos longos (`\\?\`), proteção contra loops em junções NTFS, proteção contra arquivos vazios (`0 bytes`) e filtro automático de pastas do Windows (`$RECYCLE.BIN`, `System Volume Information`, etc.).
+- **Ferramenta de Tempo Esperado e Medidor de Velocidade (`estimator.py`)**:
+  - **Antes de iniciar**: calcula automaticamente o **Tempo Esperado Total** com base no volume exato de bytes que realmente serão copiados (descontando arquivos já atualizados em mesclagens), quantidade de arquivos e paralelismo entre HDs.
+  - **Botão "Medir Velocidade / Tempo"**: realiza um teste rápido (`16 MB` sem cache via DMA) entre os HDs configurados para medir a velocidade física real da máquina em `MB/s` e refinar a estimativa de tempo antes de começar.
+  - **Durante a transferência (ETA ao vivo)**: painel dedicado exibindo **Tempo Esperado Total**, **Tempo Decorrido**, **Tempo Restante (ETA)** suavizado por janela móvel de velocidade e progresso real por volume (`GB` e `%`).
 - **Relatório Automático**:
   - Ao término da organização, gera um arquivo `relatorio_organizacao_AAAAMMDD_HHMMSS.txt` detalhando todos os itens movidos, mesclados e eventuais avisos.
 
@@ -53,9 +61,11 @@ Organiza Pastas/
 ├── organizador/
 │   ├── __init__.py          # Pacote principal
 │   ├── admin.py             # Verificação e elevação UAC de Administrador
-│   ├── classifier.py        # Extração do número da máquina e classificação por faixa
+│   ├── balancer.py          # Divisão proporcional crescente (1 a 1000) por capacidade em GB
+│   ├── classifier.py        # Extração do número da máquina (1 a 1000 vs não numerados)
 │   ├── config.py            # Constantes, faixas e filtro de arquivos de sistema
 │   ├── detector.py          # Detecção automática dos discos Backup 01 a Backup 05
+│   ├── estimator.py         # Estimador de tempo esperado e medidor de velocidade real dos HDs
 │   ├── fast_io.py           # Motor nativo Win32 (CopyFileExW / MoveFileExW) de alta velocidade
 │   ├── gui.py               # Interface gráfica (Tkinter / TTK) com simulação e progresso
 │   ├── mover.py             # Varredura, movimentação segura entre discos e mesclagem

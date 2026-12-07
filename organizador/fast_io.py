@@ -1,3 +1,4 @@
+from collections import deque
 import ctypes
 from ctypes import wintypes
 import os
@@ -62,28 +63,87 @@ class NativeCopyCancelledError(Exception):
 
 
 class TransferSpeedTracker:
-    def __init__(self) -> None:
+    def __init__(self, total_expected_bytes: int = 0) -> None:
         self._lock = threading.Lock()
         self._start_time = time.perf_counter()
         self._total_bytes = 0
+        self._total_expected_bytes = max(0, int(total_expected_bytes))
+        self._window_seconds = 10.0
+        self._samples: deque[tuple[float, int]] = deque()
+
+    def set_expected_bytes(self, total_expected_bytes: int) -> None:
+        with self._lock:
+            self._total_expected_bytes = max(0, int(total_expected_bytes))
 
     def add_bytes(self, count: int) -> None:
         if count <= 0:
             return
+        now = time.perf_counter()
         with self._lock:
             self._total_bytes += count
+            self._samples.append((now, count))
+            cutoff = now - self._window_seconds
+            while self._samples and self._samples[0][0] < cutoff:
+                self._samples.popleft()
 
     @property
     def total_bytes(self) -> int:
         with self._lock:
             return self._total_bytes
 
+    @property
+    def total_expected_bytes(self) -> int:
+        with self._lock:
+            return self._total_expected_bytes
+
+    def elapsed_seconds(self) -> float:
+        return max(0.0, time.perf_counter() - self._start_time)
+
+    def _smoothed_bytes_per_sec_unlocked(self, now: float) -> float:
+        elapsed = now - self._start_time
+        if elapsed <= 0.05 or self._total_bytes <= 0:
+            return 0.0
+        overall_bps = self._total_bytes / elapsed
+
+        cutoff = now - self._window_seconds
+        while self._samples and self._samples[0][0] < cutoff:
+            self._samples.popleft()
+
+        if len(self._samples) >= 2:
+            window_span = now - self._samples[0][0]
+            if window_span >= 0.6:
+                window_bytes = sum(b for _, b in self._samples)
+                rolling_bps = window_bytes / window_span
+                return 0.7 * rolling_bps + 0.3 * overall_bps
+        return overall_bps
+
     def current_mb_per_sec(self) -> float:
+        now = time.perf_counter()
+        with self._lock:
+            bps = self._smoothed_bytes_per_sec_unlocked(now)
+            return bps / (1024.0 * 1024.0)
+
+    def average_mb_per_sec(self) -> float:
         with self._lock:
             elapsed = time.perf_counter() - self._start_time
             if elapsed <= 0.05 or self._total_bytes <= 0:
                 return 0.0
             return (self._total_bytes / (1024.0 * 1024.0)) / elapsed
+
+    def estimate_remaining_seconds(self) -> float | None:
+        now = time.perf_counter()
+        with self._lock:
+            if self._total_expected_bytes <= 0:
+                return None
+            remaining = max(0, self._total_expected_bytes - self._total_bytes)
+            if remaining == 0:
+                return 0.0
+            if (now - self._start_time) < 0.8:
+                return None
+            bps = self._smoothed_bytes_per_sec_unlocked(now)
+            if bps <= 1024.0:
+                return None
+            return remaining / bps
 
 
 def force_normal_attributes(long_path: str) -> None:

@@ -1,6 +1,11 @@
 import os
 import re
-from organizador.config import BACKUP_RANGES, COMPOUND_EXTENSIONS, FALLBACK_SLOT
+from organizador.config import (
+    COMPOUND_EXTENSIONS,
+    FALLBACK_SLOT,
+    MAX_MACHINE_NUMBER,
+    MIN_MACHINE_NUMBER,
+)
 
 MACHINE_NUMBER_PATTERN = re.compile(
     r"^(?:backup[\s\-_:]*)?(\d+)(?=$|[\s\-_().])",
@@ -25,11 +30,12 @@ def extract_machine_number(entry_name: str, is_dir: bool) -> int | None:
     return int(match.group(1))
 
 
-def classify_entry(entry_name: str, is_dir: bool) -> tuple[str, int | None]:
-    machine_number = extract_machine_number(entry_name, is_dir)
+def is_in_numbered_range(machine_number: int | None) -> bool:
     if machine_number is None:
-        return FALLBACK_SLOT, None
-    for slot_name, start, end in BACKUP_RANGES:
-        if start <= machine_number <= end:
-            return slot_name, machine_number
+        return False
+    return MIN_MACHINE_NUMBER <= machine_number <= MAX_MACHINE_NUMBER
+
+
+def classify_fallback_only(entry_name: str, is_dir: bool) -> tuple[str, int | None]:
+    machine_number = extract_machine_number(entry_name, is_dir)
     return FALLBACK_SLOT, machine_number

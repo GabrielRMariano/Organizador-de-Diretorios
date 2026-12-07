@@ -5,11 +5,17 @@ import shutil
 import threading
 import time
 from typing import Callable
-from organizador.classifier import classify_entry
+from organizador.balancer import (
+    DiscoveredBackupItem,
+    compute_proportional_plan,
+    resolve_target_slot_for_item,
+)
+from organizador.classifier import extract_machine_number
 from organizador.config import (
     BACKUP_SLOTS,
     STAGING_DIR_NAME,
     format_bytes,
+    format_duration,
     is_ignored_entry,
 )
 from organizador.fast_io import (
@@ -47,6 +53,8 @@ class MoveTask:
     total_source_bytes: int = 0
     net_target_bytes: int = 0
     peak_target_bytes: int = 0
+    bytes_to_copy: int = 0
+    file_count: int = 0
     from_staging: bool = False
 
 
@@ -81,6 +89,8 @@ class ScanSummary:
     tasks: list[MoveTask] = field(default_factory=list)
     already_organized_count: int = 0
     disk_forecasts: dict[str, DiskSpaceForecast] = field(default_factory=dict)
+    slot_ranges: dict[str, str] = field(default_factory=dict)
+    slot_assigned_bytes: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
 
@@ -103,6 +113,7 @@ class ExecutionSummary:
     staging_maneuvers: int = 0
     average_speed_mb_s: float = 0.0
     total_transferred_bytes: int = 0
+    elapsed_seconds: float = 0.0
 
     @property
     def total_succeeded(self) -> int:
@@ -277,27 +288,29 @@ def calculate_task_space_requirements(
     lp_dst: str,
     is_dir: bool,
     cancel_event: threading.Event | None = None,
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, int, int]:
     if not is_dir:
         try:
             src_stat = os.stat(lp_src)
         except OSError:
-            return 0, 0, 0
+            return 0, 0, 0, 0, 0
         total_src = int(src_stat.st_size)
         if not os.path.exists(lp_dst) or os.path.isdir(lp_dst):
-            return total_src, total_src, total_src
+            return total_src, total_src, total_src, total_src, 1
         try:
             dst_stat = os.stat(lp_dst)
         except OSError:
-            return total_src, total_src, total_src
+            return total_src, total_src, total_src, total_src, 1
         if should_source_replace_destination(src_stat, dst_stat):
             net_add = max(0, total_src - int(dst_stat.st_size))
-            return total_src, net_add, total_src
-        return total_src, 0, 0
+            return total_src, net_add, total_src, total_src, 1
+        return total_src, 0, 0, 0, 1
 
     total_src = 0
     net_target = 0
     max_overwrite_coexist = 0
+    bytes_to_copy = 0
+    file_count = 0
     dst_root_exists = os.path.isdir(lp_dst)
 
     stack: list[tuple[str, str, bool]] = [(lp_src, lp_dst, dst_root_exists)]
@@ -343,22 +356,27 @@ def calculate_task_space_requirements(
                         continue
                     src_size = int(src_stat.st_size)
                     total_src += src_size
+                    file_count += 1
 
                     if dst_match is None:
                         net_target += src_size
+                        bytes_to_copy += src_size
                         continue
                     try:
                         if dst_match.is_dir(follow_symlinks=False):
                             net_target += src_size
+                            bytes_to_copy += src_size
                             continue
                         dst_stat = dst_match.stat(follow_symlinks=False)
                     except OSError:
                         net_target += src_size
+                        bytes_to_copy += src_size
                         continue
 
                     if should_source_replace_destination(src_stat, dst_stat):
                         dst_size = int(dst_stat.st_size)
                         net_target += max(0, src_size - dst_size)
+                        bytes_to_copy += src_size
                         coexist = min(src_size, dst_size)
                         if coexist > max_overwrite_coexist:
                             max_overwrite_coexist = coexist
@@ -366,7 +384,7 @@ def calculate_task_space_requirements(
             continue
 
     peak_target = net_target + max_overwrite_coexist
-    return total_src, net_target, peak_target
+    return total_src, net_target, peak_target, bytes_to_copy, file_count
 
 
 def copy_file_verified(
@@ -418,15 +436,51 @@ def validate_slot_paths(slot_paths: dict[str, str]) -> list[str]:
     return problems
 
 
-def _scan_single_slot(
+def measure_source_item(
+    lp_src: str,
+    is_dir: bool,
+    cancel_event: threading.Event | None = None,
+) -> tuple[int, int]:
+    if not is_dir:
+        try:
+            return int(os.stat(lp_src).st_size), 1
+        except OSError:
+            return 0, 0
+
+    total_bytes = 0
+    total_files = 0
+    stack = [lp_src]
+    while stack:
+        if cancel_event and cancel_event.is_set():
+            raise OperationCancelledError("Operação cancelada pelo usuário.")
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as iterator:
+                for entry in iterator:
+                    if is_entry_reparse_point(entry):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            st = entry.stat(follow_symlinks=False)
+                            total_bytes += int(st.st_size)
+                            total_files += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total_bytes, total_files
+
+
+def _discover_single_slot(
     source_slot: str,
     slot_paths: dict[str, str],
     slot_root_set: set[str],
     progress_callback: Callable[[str], None] | None,
     cancel_event: threading.Event | None,
-) -> tuple[str, list[MoveTask], int, list[str]]:
-    local_tasks: list[MoveTask] = []
-    organized_count = 0
+) -> tuple[str, list[DiscoveredBackupItem], list[str]]:
+    discovered: list[DiscoveredBackupItem] = []
     local_errors: list[str] = []
 
     source_root = os.path.abspath(slot_paths[source_slot])
@@ -467,46 +521,62 @@ def _scan_single_slot(
                 local_errors.append(f"Erro ao inspecionar {normal_entry_path}: {exc}")
                 continue
 
-            target_slot, machine_number = classify_entry(entry.name, is_dir)
-            if target_slot == source_slot and not is_staging_root:
-                organized_count += 1
-                continue
-
             if progress_callback:
-                progress_callback(f"Analisando: {entry.name} ({source_slot})")
+                progress_callback(f"Medindo tamanho: {entry.name} ({source_slot})")
 
-            target_root = os.path.abspath(slot_paths[target_slot])
-            target_path = os.path.join(target_root, entry.name)
-            dest_exists_on_disk = os.path.exists(to_long_path(target_path))
-
+            machine_number = extract_machine_number(entry.name, is_dir)
             try:
-                total_src_b, net_dst_b, peak_dst_b = calculate_task_space_requirements(
+                size_b, f_count = measure_source_item(
                     to_long_path(normal_entry_path),
-                    to_long_path(target_path),
                     is_dir,
                     cancel_event,
                 )
             except OperationCancelledError:
-                return source_slot, local_tasks, organized_count, local_errors
+                return source_slot, discovered, local_errors
 
-            local_tasks.append(
-                MoveTask(
+            discovered.append(
+                DiscoveredBackupItem(
                     name=entry.name,
                     is_dir=is_dir,
                     machine_number=machine_number,
                     source_slot=source_slot,
-                    target_slot=target_slot,
                     source_path=normal_entry_path,
-                    target_path=target_path,
-                    will_merge=dest_exists_on_disk,
-                    total_source_bytes=total_src_b,
-                    net_target_bytes=net_dst_b,
-                    peak_target_bytes=peak_dst_b,
+                    size_bytes=size_b,
+                    file_count=f_count,
                     from_staging=is_staging_root,
                 )
             )
 
-    return source_slot, local_tasks, organized_count, local_errors
+    return source_slot, discovered, local_errors
+
+
+def _compute_slot_available_budgets(
+    slot_paths: dict[str, str],
+    forecasts: dict[str, DiskSpaceForecast],
+    items_by_slot: dict[str, list[DiscoveredBackupItem]],
+    usage_provider: DiskUsageProvider | None,
+) -> dict[str, int]:
+    hw_groups: dict[str, list[str]] = {}
+    for slot in BACKUP_SLOTS:
+        hw_key = get_slot_hardware_key(slot, slot_paths, usage_provider)
+        hw_groups.setdefault(hw_key, []).append(slot)
+
+    budgets: dict[str, int] = {}
+    for group_slots in hw_groups.values():
+        rep_fc = forecasts[group_slots[0]]
+        managed_on_volume = sum(
+            it.size_bytes
+            for s in group_slots
+            for it in items_by_slot.get(s, [])
+        )
+        usable_volume_bytes = max(
+            len(group_slots),
+            rep_fc.free_bytes_now + managed_on_volume - rep_fc.safety_reserve_bytes,
+        )
+        per_slot = max(1, usable_volume_bytes // len(group_slots))
+        for s in group_slots:
+            budgets[s] = per_slot
+    return budgets
 
 
 def scan_organization_plan(
@@ -552,11 +622,11 @@ def scan_organization_plan(
                 last_emit[0] = now
                 progress_callback(msg)
 
-    slot_results: dict[str, tuple[list[MoveTask], int, list[str]]] = {}
+    items_by_slot: dict[str, list[DiscoveredBackupItem]] = {}
     with ThreadPoolExecutor(max_workers=len(BACKUP_SLOTS)) as pool:
         futures = [
             pool.submit(
-                _scan_single_slot,
+                _discover_single_slot,
                 slot,
                 slot_paths,
                 slot_root_set,
@@ -566,35 +636,99 @@ def scan_organization_plan(
             for slot in BACKUP_SLOTS
         ]
         for fut in as_completed(futures):
-            slot_name, tasks_list, org_count, errs = fut.result()
-            slot_results[slot_name] = (tasks_list, org_count, errs)
+            slot_name, disc_list, errs = fut.result()
+            items_by_slot[slot_name] = disc_list
+            summary.errors.extend(errs)
+
+    if cancel_event and cancel_event.is_set():
+        return summary
+
+    all_discovered: list[DiscoveredBackupItem] = []
+    for slot in BACKUP_SLOTS:
+        all_discovered.extend(items_by_slot.get(slot, []))
+
+    slot_budgets = _compute_slot_available_budgets(
+        slot_paths,
+        summary.disk_forecasts,
+        items_by_slot,
+        usage_provider,
+    )
+    prop_plan = compute_proportional_plan(all_discovered, slot_budgets)
+    summary.slot_ranges = dict(prop_plan.slot_ranges)
+    summary.slot_assigned_bytes = dict(prop_plan.slot_assigned_bytes)
 
     planned_destinations: set[str] = set()
     for slot in BACKUP_SLOTS:
-        if slot not in slot_results:
-            continue
-        tasks_list, org_count, errs = slot_results[slot]
-        summary.already_organized_count += org_count
-        summary.errors.extend(errs)
+        for item in items_by_slot.get(slot, []):
+            if cancel_event and cancel_event.is_set():
+                return summary
 
-        for task in tasks_list:
-            normalized_target = os.path.normcase(os.path.abspath(task.target_path))
-            if normalized_target in planned_destinations:
-                task.will_merge = True
+            target_slot = resolve_target_slot_for_item(item.machine_number, prop_plan)
+            if target_slot == item.source_slot and not item.from_staging:
+                summary.already_organized_count += 1
+                continue
+
+            target_root = os.path.abspath(slot_paths[target_slot])
+            target_path = os.path.join(target_root, item.name)
+            normalized_target = os.path.normcase(os.path.abspath(target_path))
+            dest_exists_on_disk = os.path.exists(to_long_path(target_path))
+
+            if dest_exists_on_disk:
+                try:
+                    (
+                        total_src_b,
+                        net_dst_b,
+                        peak_dst_b,
+                        copy_b,
+                        f_count,
+                    ) = calculate_task_space_requirements(
+                        to_long_path(item.source_path),
+                        to_long_path(target_path),
+                        item.is_dir,
+                        cancel_event,
+                    )
+                except OperationCancelledError:
+                    return summary
+            else:
+                total_src_b = item.size_bytes
+                net_dst_b = item.size_bytes
+                peak_dst_b = item.size_bytes
+                copy_b = item.size_bytes
+                f_count = item.file_count
+
+            will_merge = dest_exists_on_disk or (normalized_target in planned_destinations)
             planned_destinations.add(normalized_target)
 
-            src_scan_root = os.path.dirname(os.path.abspath(task.source_path))
-            target_root = os.path.abspath(slot_paths[task.target_slot])
+            src_scan_root = os.path.dirname(os.path.abspath(item.source_path))
             same_disk = same_filesystem(
                 to_long_path(src_scan_root),
                 to_long_path(target_root),
                 usage_provider,
             )
             if not same_disk:
-                summary.disk_forecasts[task.source_slot].outgoing_bytes += task.total_source_bytes
-                summary.disk_forecasts[task.target_slot].incoming_net_bytes += task.net_target_bytes
+                summary.disk_forecasts[item.source_slot].outgoing_bytes += total_src_b
+                summary.disk_forecasts[target_slot].incoming_net_bytes += net_dst_b
+            elif not will_merge:
+                copy_b = 0
 
-            summary.tasks.append(task)
+            summary.tasks.append(
+                MoveTask(
+                    name=item.name,
+                    is_dir=item.is_dir,
+                    machine_number=item.machine_number,
+                    source_slot=item.source_slot,
+                    target_slot=target_slot,
+                    source_path=item.source_path,
+                    target_path=target_path,
+                    will_merge=will_merge,
+                    total_source_bytes=total_src_b,
+                    net_target_bytes=net_dst_b,
+                    peak_target_bytes=peak_dst_b,
+                    bytes_to_copy=copy_b,
+                    file_count=f_count,
+                    from_staging=item.from_staging,
+                )
+            )
 
     return summary
 
@@ -1001,7 +1135,13 @@ def can_task_fit_on_destination(
         return True, 0, 0
 
     if recalculate_sizes or (task.total_source_bytes == 0 and task.peak_target_bytes == 0):
-        total_src, net_dst, peak_dst = calculate_task_space_requirements(
+        (
+            total_src,
+            net_dst,
+            peak_dst,
+            copy_b,
+            f_count,
+        ) = calculate_task_space_requirements(
             lp_src,
             lp_dst,
             task.is_dir,
@@ -1009,6 +1149,8 @@ def can_task_fit_on_destination(
         task.total_source_bytes = total_src
         task.net_target_bytes = net_dst
         task.peak_target_bytes = peak_dst
+        task.bytes_to_copy = copy_b
+        task.file_count = f_count
     else:
         net_dst = task.net_target_bytes
         peak_dst = task.peak_target_bytes
@@ -1215,6 +1357,7 @@ def execute_organization_plan(
     cancel_event: threading.Event | None = None,
     slot_paths: dict[str, str] | None = None,
     usage_provider: DiskUsageProvider | None = None,
+    timing_callback: Callable[[int, int, float, float, float | None], None] | None = None,
 ) -> ExecutionSummary:
     summary = ExecutionSummary()
     total_tasks = len(tasks)
@@ -1226,12 +1369,13 @@ def execute_organization_plan(
     completed_count = 0
     pass_number = 0
     max_passes = max(total_tasks * 4 + 6, 12)
-    speed_tracker = TransferSpeedTracker()
+    initial_expected_bytes = sum(max(0, t.bytes_to_copy) for t in pending)
+    speed_tracker = TransferSpeedTracker(total_expected_bytes=initial_expected_bytes)
     ui_lock = threading.Lock()
     last_ui_emit = [0.0]
 
     def emit_progress(detail_text: str, force: bool = False) -> None:
-        if not progress_callback:
+        if not progress_callback and not timing_callback:
             return
         now = time.monotonic()
         with ui_lock:
@@ -1240,8 +1384,28 @@ def execute_organization_plan(
             last_ui_emit[0] = now
             done_snapshot = completed_count
         mb_s = speed_tracker.current_mb_per_sec()
-        speed_suffix = f" [{mb_s:.1f} MB/s]" if mb_s >= 0.1 else ""
-        progress_callback(done_snapshot, total_tasks, f"{detail_text}{speed_suffix}")
+        elapsed_s = speed_tracker.elapsed_seconds()
+        eta_s = speed_tracker.estimate_remaining_seconds()
+        if timing_callback:
+            timing_callback(
+                speed_tracker.total_bytes,
+                speed_tracker.total_expected_bytes,
+                mb_s,
+                elapsed_s,
+                eta_s,
+            )
+        if progress_callback:
+            speed_suffix = f" [{mb_s:.1f} MB/s]" if mb_s >= 0.1 else ""
+            eta_suffix = (
+                f" | Restante: ~{format_duration(eta_s)}"
+                if eta_s is not None and eta_s > 0
+                else ""
+            )
+            progress_callback(
+                done_snapshot,
+                total_tasks,
+                f"{detail_text}{speed_suffix}{eta_suffix}",
+            )
 
     def emit_log(message: str) -> None:
         if log_callback:
@@ -1435,6 +1599,9 @@ def execute_organization_plan(
                     candidate_task.source_path = staged_path
                     candidate_task.source_slot = helper_slot
                     candidate_task.from_staging = True
+                    speed_tracker.set_expected_bytes(
+                        speed_tracker.total_expected_bytes + candidate_task.total_source_bytes
+                    )
                     summary.staging_maneuvers += 1
                     continue
 
@@ -1464,6 +1631,7 @@ def execute_organization_plan(
     finally:
         cleanup_all_staging_folders(resolved_slots)
         summary.total_transferred_bytes = speed_tracker.total_bytes
-        summary.average_speed_mb_s = speed_tracker.current_mb_per_sec()
+        summary.average_speed_mb_s = speed_tracker.average_mb_per_sec()
+        summary.elapsed_seconds = speed_tracker.elapsed_seconds()
 
     return summary

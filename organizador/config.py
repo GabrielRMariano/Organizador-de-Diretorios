@@ -12,19 +12,15 @@ BACKUP_SLOTS = (
 )
 
 SLOT_DESCRIPTIONS = {
-    "Backup 01": "Máquinas 1 a 250",
-    "Backup 02": "Máquinas 251 a 500",
-    "Backup 03": "Máquinas 501 a 750",
-    "Backup 04": "Máquinas 751 a 1000",
-    "Backup 05": "Não numerados / Outros",
+    "Backup 01": "Faixa proporcional 1/5 (crescente)",
+    "Backup 02": "Faixa proporcional 2/5 (crescente)",
+    "Backup 03": "Faixa proporcional 3/5 (crescente)",
+    "Backup 04": "Faixa proporcional 4/5 (crescente)",
+    "Backup 05": "Faixa final (até 1000) + Não numerados",
 }
 
-BACKUP_RANGES = (
-    ("Backup 01", 1, 250),
-    ("Backup 02", 251, 500),
-    ("Backup 03", 501, 750),
-    ("Backup 04", 751, 1000),
-)
+MIN_MACHINE_NUMBER = 1
+MAX_MACHINE_NUMBER = 1000
 
 FALLBACK_SLOT = "Backup 05"
 
@@ -72,6 +68,21 @@ def format_bytes(num_bytes: int) -> str:
     return f"{sign}{value:.2f} TB"
 
 
+def format_duration(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "Calculando..."
+    if seconds < 1.0:
+        return "< 1s"
+    total_sec = int(round(seconds))
+    hours, rem = divmod(total_sec, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}h {minutes:02d}m {secs:02d}s"
+    if minutes > 0:
+        return f"{minutes:02d}m {secs:02d}s"
+    return f"{secs}s"
+
+
 def get_runtime_executable_path() -> str:
     if getattr(sys, "frozen", False):
         return os.path.normcase(os.path.abspath(sys.executable))
@@ -86,7 +97,7 @@ def is_ignored_entry(name: str, full_path: str) -> bool:
         return True
     if lowered.startswith("$") or lowered.startswith("found."):
         return True
-    if lowered.endswith(".part_orgtmp"):
+    if lowered.endswith(".part_orgtmp") or lowered.startswith(".organiza_speedtest_"):
         return True
     if lowered.startswith("relatorio_organizacao_") and lowered.endswith(".txt"):
         return True

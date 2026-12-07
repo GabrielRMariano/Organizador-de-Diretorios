@@ -1,7 +1,8 @@
 from datetime import datetime
 import os
 import sys
-from organizador.config import BACKUP_SLOTS, format_bytes
+from organizador.config import BACKUP_SLOTS, format_bytes, format_duration
+from organizador.estimator import estimate_plan_duration
 from organizador.mover import ExecutionSummary, ScanSummary
 
 
@@ -15,6 +16,7 @@ def format_report_text(
     slot_paths: dict[str, str],
     scan_summary: ScanSummary,
     execution_summary: ExecutionSummary | None = None,
+    measured_speed_mb_s: float | None = None,
 ) -> str:
     timestamp = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     lines = [
@@ -22,15 +24,22 @@ def format_report_text(
         f"Data/Hora: {timestamp}",
         "=" * 76,
         "",
-        "DISCOS E PREVISÃO DE ESPAÇO:",
+        "DISCOS, FAIXAS PROPORCIONAIS E PREVISÃO DE ESPAÇO:",
     ]
     for slot in BACKUP_SLOTS:
         path = slot_paths.get(slot, "")
+        range_label = scan_summary.slot_ranges.get(slot, "")
+        assigned_b = scan_summary.slot_assigned_bytes.get(slot, 0)
+        range_prefix = (
+            f"[{range_label} | Peso atribuído: {format_bytes(assigned_b)}] "
+            if range_label
+            else ""
+        )
         forecast = scan_summary.disk_forecasts.get(slot)
         if forecast and forecast.total_bytes > 0:
             deficit_tag = " [ALERTA: ESPAÇO INSUFICIENTE]" if forecast.has_final_deficit else ""
             lines.append(
-                f"  - {slot}: {path} | "
+                f"  - {slot}: {path} | {range_prefix}"
                 f"Livre atual: {format_bytes(forecast.free_bytes_now)} "
                 f"({forecast.used_percent_now:.1f}% usado) | "
                 f"Saindo: -{format_bytes(forecast.outgoing_bytes)} | "
@@ -39,14 +48,20 @@ def format_report_text(
                 f"{deficit_tag}"
             )
         else:
-            lines.append(f"  - {slot}: {path}")
+            lines.append(f"  - {slot}: {path} {range_prefix}".rstrip())
 
+    time_est = estimate_plan_duration(scan_summary, slot_paths, measured_speed_mb_s)
+    speed_origin = "medida nos HDs" if time_est.used_measured_speed else "referência padrão"
     lines.extend(
         [
             "",
-            "RESUMO DA ANÁLISE:",
+            "RESUMO DA ANÁLISE E TEMPO ESPERADO:",
             f"  - Itens já no disco correto: {scan_summary.already_organized_count}",
             f"  - Itens fora do disco correto: {len(scan_summary.tasks)}",
+            f"  - Volume estimado para cópia: {format_bytes(time_est.total_bytes_to_copy)} "
+            f"({time_est.total_files} arquivo(s))",
+            f"  - Tempo esperado estimado: ~{format_duration(time_est.estimated_seconds)} "
+            f"(base {time_est.reference_speed_mb_s:.1f} MB/s - {speed_origin})",
         ]
     )
 
@@ -71,6 +86,7 @@ def format_report_text(
                 "",
                 "RESUMO DA EXECUÇÃO:",
                 f"  - Cancelado pelo usuário: {'Sim' if execution_summary.cancelled else 'Não'}",
+                f"  - Tempo total decorrido: {format_duration(execution_summary.elapsed_seconds)}",
                 f"  - Itens concluídos com sucesso: {execution_summary.total_succeeded}",
                 f"  - Itens mantidos na origem por HD destino cheio: {execution_summary.total_skipped_full_disk}",
                 f"  - Manobras automáticas entre HDs cheios: {execution_summary.staging_maneuvers}",
