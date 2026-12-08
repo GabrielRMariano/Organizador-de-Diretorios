@@ -16,7 +16,10 @@ dist/
 .vscode/
 
 *.part_orgtmp
+*.json.tmp
+plano_execucao_ativo.json
 .organiza_staging_temp/
 relatorio_organizacao_*.txt
 organiza_backups_erro.log
+organiza_backups_crash_nativo.log
 *.log

@@ -1,61 +1,15 @@
 from collections import deque
-import ctypes
-from ctypes import wintypes
 import os
+import shutil
+import stat
+import subprocess
 import threading
 import time
 from typing import Callable
 import uuid
 
-COPY_FILE_NO_BUFFERING = 0x00001000
-MOVEFILE_REPLACE_EXISTING = 0x00000001
-MOVEFILE_WRITE_THROUGH = 0x00000008
-FILE_ATTRIBUTE_NORMAL = 0x00000080
-PROGRESS_CONTINUE = 0
-PROGRESS_CANCEL = 1
-
-UNBUFFERED_THRESHOLD_BYTES = 8 * 1024 * 1024
-CALLBACK_THRESHOLD_BYTES = 16 * 1024 * 1024
-SMALL_FILE_BATCH_THRESHOLD_BYTES = 512 * 1024
-SMALL_FILE_WORKERS = 4
-
-PROGRESS_ROUTINE = ctypes.WINFUNCTYPE(
-    wintypes.DWORD,
-    ctypes.c_longlong,
-    ctypes.c_longlong,
-    ctypes.c_longlong,
-    ctypes.c_longlong,
-    wintypes.DWORD,
-    wintypes.DWORD,
-    wintypes.HANDLE,
-    wintypes.HANDLE,
-    wintypes.LPVOID,
-)
-NULL_PROGRESS_ROUTINE = PROGRESS_ROUTINE()
-
-_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_kernel32.CopyFileExW.argtypes = [
-    wintypes.LPCWSTR,
-    wintypes.LPCWSTR,
-    PROGRESS_ROUTINE,
-    wintypes.LPVOID,
-    ctypes.POINTER(wintypes.BOOL),
-    wintypes.DWORD,
-]
-_kernel32.CopyFileExW.restype = wintypes.BOOL
-
-_kernel32.MoveFileExW.argtypes = [
-    wintypes.LPCWSTR,
-    wintypes.LPCWSTR,
-    wintypes.DWORD,
-]
-_kernel32.MoveFileExW.restype = wintypes.BOOL
-
-_kernel32.SetFileAttributesW.argtypes = [
-    wintypes.LPCWSTR,
-    wintypes.DWORD,
-]
-_kernel32.SetFileAttributesW.restype = wintypes.BOOL
+COPY_CHUNK_BYTES = 4 * 1024 * 1024
+CREATE_NO_WINDOW = 0x08000000
 
 
 class NativeCopyCancelledError(Exception):
@@ -147,7 +101,11 @@ class TransferSpeedTracker:
 
 
 def force_normal_attributes(long_path: str) -> None:
-    _kernel32.SetFileAttributesW(long_path, FILE_ATTRIBUTE_NORMAL)
+    try:
+        current_mode = os.stat(long_path).st_mode
+        os.chmod(long_path, current_mode | stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
 
 
 def unlink_fast(long_path: str) -> None:
@@ -169,26 +127,19 @@ def is_entry_reparse_point(entry: os.DirEntry) -> bool:
     return False
 
 
-def native_atomic_replace(lp_temp: str, lp_dst: str) -> None:
-    flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-    if _kernel32.MoveFileExW(lp_temp, lp_dst, flags):
-        return
-    force_normal_attributes(lp_dst)
-    if _kernel32.MoveFileExW(lp_temp, lp_dst, flags):
-        return
-    err_code = ctypes.get_last_error()
-    raise OSError(err_code, f"MoveFileExW falhou ao substituir destino (erro {err_code})")
-
-
 def native_move_same_volume(lp_src: str, lp_dst: str, overwrite: bool = False) -> bool:
-    flags = MOVEFILE_REPLACE_EXISTING if overwrite else 0
-    if _kernel32.MoveFileExW(lp_src, lp_dst, flags):
+    try:
+        if overwrite:
+            if os.path.exists(lp_dst):
+                force_normal_attributes(lp_dst)
+            os.replace(lp_src, lp_dst)
+        else:
+            if os.path.exists(lp_dst):
+                return False
+            os.rename(lp_src, lp_dst)
         return True
-    if overwrite:
-        force_normal_attributes(lp_dst)
-        if _kernel32.MoveFileExW(lp_src, lp_dst, flags):
-            return True
-    return False
+    except OSError:
+        return False
 
 
 def native_copy_verified(
@@ -197,88 +148,36 @@ def native_copy_verified(
     expected_size: int,
     cancel_event: threading.Event | None = None,
     speed_tracker: TransferSpeedTracker | None = None,
-    progress_ping: threading.Event | Callable | None = None,
+    progress_ping: Callable[[], None] | None = None,
 ) -> None:
     if cancel_event and cancel_event.is_set():
         raise NativeCopyCancelledError("Operação cancelada pelo usuário.")
 
     dst_parent = os.path.dirname(lp_dst)
+    os.makedirs(dst_parent, exist_ok=True)
     temp_name = f"{os.path.basename(lp_dst)}.{uuid.uuid4().hex[:8]}.part_orgtmp"
     lp_temp = os.path.join(dst_parent, temp_name)
 
-    cancel_flag = wintypes.BOOL(0)
-    copy_flags = (
-        COPY_FILE_NO_BUFFERING
-        if expected_size >= UNBUFFERED_THRESHOLD_BYTES
-        else 0
-    )
-
-    last_reported = [0]
-    use_callback = expected_size >= CALLBACK_THRESHOLD_BYTES and (
-        cancel_event is not None or speed_tracker is not None or progress_ping is not None
-    )
-
-    def _on_chunk(
-        total_size: int,
-        total_transferred: int,
-        _stream_size: int,
-        _stream_transferred: int,
-        _stream_num: int,
-        _reason: int,
-        _hsrc: int,
-        _hdst: int,
-        _data: int,
-    ) -> int:
-        if cancel_event and cancel_event.is_set():
-            return PROGRESS_CANCEL
-        delta = int(total_transferred) - last_reported[0]
-        if delta > 0:
-            last_reported[0] = int(total_transferred)
-            if speed_tracker is not None:
-                speed_tracker.add_bytes(delta)
-            if callable(progress_ping):
-                progress_ping()
-        return PROGRESS_CONTINUE
-
-    cb_ref = PROGRESS_ROUTINE(_on_chunk) if use_callback else NULL_PROGRESS_ROUTINE
-
     try:
-        ok = bool(
-            _kernel32.CopyFileExW(
-                lp_src,
-                lp_temp,
-                cb_ref,
-                None,
-                ctypes.byref(cancel_flag),
-                copy_flags,
-            )
-        )
-        if not ok:
-            err_code = ctypes.get_last_error()
-            if cancel_event and cancel_event.is_set():
-                raise NativeCopyCancelledError("Operação cancelada pelo usuário.")
-            if copy_flags != 0:
-                last_reported[0] = 0
-                ok = bool(
-                    _kernel32.CopyFileExW(
-                        lp_src,
-                        lp_temp,
-                        cb_ref,
-                        None,
-                        ctypes.byref(cancel_flag),
-                        0,
-                    )
-                )
-                if not ok:
-                    err_code = ctypes.get_last_error()
-                    if cancel_event and cancel_event.is_set():
-                        raise NativeCopyCancelledError("Operação cancelada pelo usuário.")
-                    raise OSError(err_code, f"CopyFileExW falhou (código {err_code})")
-            else:
-                raise OSError(err_code, f"CopyFileExW falhou (código {err_code})")
+        with open(lp_src, "rb") as reader, open(lp_temp, "wb") as writer:
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    raise NativeCopyCancelledError("Operação cancelada pelo usuário.")
+                chunk = reader.read(COPY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                if speed_tracker is not None:
+                    speed_tracker.add_bytes(len(chunk))
+                if progress_ping is not None:
+                    progress_ping()
+            writer.flush()
+            os.fsync(writer.fileno())
 
-        if not use_callback and speed_tracker is not None and expected_size > 0:
-            speed_tracker.add_bytes(expected_size)
+        try:
+            shutil.copystat(lp_src, lp_temp)
+        except OSError:
+            pass
 
         temp_size = os.stat(lp_temp).st_size
         if temp_size != expected_size:
@@ -286,7 +185,9 @@ def native_copy_verified(
                 f"Tamanho divergente após cópia ({temp_size} != {expected_size})"
             )
 
-        native_atomic_replace(lp_temp, lp_dst)
+        if os.path.exists(lp_dst):
+            force_normal_attributes(lp_dst)
+        os.replace(lp_temp, lp_dst)
     except Exception:
         if os.path.exists(lp_temp):
             try:
@@ -294,3 +195,106 @@ def native_copy_verified(
             except OSError:
                 pass
         raise
+
+
+def get_robocopy_executable() -> str:
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = os.path.join(sys_root, "System32", "robocopy.exe")
+    if os.path.isfile(candidate):
+        return candidate
+    return "robocopy"
+
+
+def normalize_robocopy_dir_arg(path: str) -> str:
+    clean = path
+    if clean.startswith("\\\\?\\UNC\\"):
+        clean = "\\\\" + clean[8:]
+    elif clean.startswith("\\\\?\\"):
+        clean = clean[4:]
+    clean = os.path.abspath(clean)
+    if len(clean) > 3 and clean.endswith("\\"):
+        clean = clean.rstrip("\\")
+    return clean
+
+
+def _invoke_robocopy_process(
+    cmd: list[str],
+    cancel_event: threading.Event | None,
+    progress_ping: Callable[[], None] | None,
+) -> tuple[int, str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="oem",
+        errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+    )
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                output = ""
+                if proc.stdout:
+                    try:
+                        output = proc.stdout.read()
+                    except Exception:
+                        output = ""
+                return int(rc), output.strip()
+
+            if cancel_event and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise NativeCopyCancelledError("Operação cancelada pelo usuário.")
+
+            if progress_ping is not None:
+                progress_ping()
+            time.sleep(0.20)
+    finally:
+        if proc.stdout:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+
+def run_robocopy_directory_move(
+    src_dir: str,
+    dst_dir: str,
+    cancel_event: threading.Event | None = None,
+    progress_ping: Callable[[], None] | None = None,
+) -> tuple[int, str]:
+    robocopy_bin = get_robocopy_executable()
+    clean_src = normalize_robocopy_dir_arg(src_dir)
+    clean_dst = normalize_robocopy_dir_arg(dst_dir)
+
+    primary_cmd = [
+        robocopy_bin,
+        clean_src,
+        clean_dst,
+        "/E",
+        "/MOVE",
+        "/J",
+        "/COPY:DAT",
+        "/DCOPY:DA",
+        "/XO",
+        "/XJ",
+        "/MT:8",
+        "/R:2",
+        "/W:1",
+        "/NP",
+        "/NFL",
+        "/NDL",
+        "/NJH",
+        "/NJS",
+    ]
+    rc, out = _invoke_robocopy_process(primary_cmd, cancel_event, progress_ping)
+    if rc == 16 and os.path.isdir(clean_src):
+        fallback_cmd = [flag for flag in primary_cmd if flag != "/J"]
+        rc, out = _invoke_robocopy_process(fallback_cmd, cancel_event, progress_ping)
+    return rc, out

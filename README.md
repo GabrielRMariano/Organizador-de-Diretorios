@@ -38,12 +38,11 @@ Em vez de usar faixas estáticas que poderiam lotar um HD e deixar outro vazio, 
   - Analisa todos os discos e exibe na tabela exatamente o que será movido ou mesclado, sem alterar nenhum arquivo.
 - **Mesclagem Inteligente de Duplicados**:
   - Quando uma pasta ou arquivo já existe no disco de destino (por exemplo, `Backup - 0845` presente em dois discos), o conteúdo é **mesclado**, sobrescrevendo apenas os arquivos cuja data de modificação seja mais recente e preservando arquivos já mais novos no destino.
-- **Transferência de Alta Velocidade entre HDs (`fast_io.py`)**:
-  - **Motor nativo Win32 (`CopyFileExW` + `MoveFileExW`)**: executa a cópia direto na API nativa do kernel do Windows (sem gargalo de buffers em Python/GIL), preservando metadados em uma única operação e gravando a troca final com `MOVEFILE_WRITE_THROUGH` após conferir o tamanho do temporário `.part_orgtmp`.
-  - **I/O Direto sem Buffer (`COPY_FILE_NO_BUFFERING`) para arquivos grandes (`>= 8 MB`)**: mesmo mecanismo do `robocopy /J`, gravando via DMA direto nos setores físicos do HD sem saturar a memória RAM do Windows.
-  - **Transferência Paralela entre Pares de HDs Independentes**: quando há transferências entre discos distintos que não colidem (ex.: `Backup 02 -> Backup 01` ao mesmo tempo que `Backup 04 -> Backup 03`), transfere em paralelo dobrando a taxa total sem causar disputa de agulha no mesmo HD.
-  - **Pipeline para Milhares de Arquivos Pequenos (`< 512 KB`) + Varredura Paralela**: varre os 5 HDs simultaneamente usando metadados em cache do `os.scandir` (`DirEntry`) e agrupa arquivos pequenos em lotes concorrentes, mantendo arquivos maiores sequenciais e exibindo a velocidade real em **`MB/s`**.
-  - Suporte nativo a caminhos longos (`\\?\`), proteção contra loops em junções NTFS, proteção contra arquivos vazios (`0 bytes`) e filtro automático de pastas do Windows (`$RECYCLE.BIN`, `System Volume Information`, etc.).
+- **Arquitetura Híbrida Anti-Crash (Robocopy Isolado + Checkpoint + Watchdog)**:
+  - **Cópia via `robocopy.exe` oficial do Windows em processo isolado (`fast_io.py`)**: elimina 100% dos callbacks C (`ctypes`) e compartilhamento de ponteiros em threads Python, utilizando `/E /MOVE /J /XO /XJ /MT:8` nativo do Windows Server (I/O sem buffer para arquivos grandes, 8 threads nativas em C++, proteção contra loops de atalhos NTFS e preservação automática do arquivo mais recente).
+  - **Checkpoint Automático (`checkpoint.py` — `plano_execucao_ativo.json`)**: trava o plano proporcional no início e grava o progresso a cada pasta concluída; se faltar energia ou o PC reiniciar, retoma exatamente da pasta onde parou.
+  - **Modo Servidor Blindado com Watchdog Auto-Restart (`cli.py` / `OrganizaBackups_CLI.exe`)**: roda em console puro do Windows (sem carregar `Tcl/Tk`) com um supervisor *Watchdog* que monitora o trabalhador e, caso ocorra qualquer falha inesperada, religa e retoma automaticamente em 3 segundos a partir do último checkpoint até concluir 100%.
+  - **Extração fora da `%TEMP%` + Versão Portátil Pré-Extraída**: os executáveis únicos extraem suas bibliotecas em `%LOCALAPPDATA%\OrganizaBackupsCache` (evitando que a limpeza automática de `%TEMP%` do Windows em HDs cheios derrube o app), além de contar com a pasta `dist/OrganizaBackups_Portatil/` (`--onedir`) que roda sem precisar extrair nada.
 - **Ferramenta de Tempo Esperado e Medidor de Velocidade (`estimator.py`)**:
   - **Antes de iniciar**: calcula automaticamente o **Tempo Esperado Total** com base no volume exato de bytes que realmente serão copiados (descontando arquivos já atualizados em mesclagens), quantidade de arquivos e paralelismo entre HDs.
   - **Botão "Medir Velocidade / Tempo"**: realiza um teste rápido (`16 MB` sem cache via DMA) entre os HDs configurados para medir a velocidade física real da máquina em `MB/s` e refinar a estimativa de tempo antes de começar.
@@ -62,16 +61,20 @@ Organiza Pastas/
 │   ├── __init__.py          # Pacote principal
 │   ├── admin.py             # Verificação e elevação UAC de Administrador
 │   ├── balancer.py          # Divisão proporcional crescente (1 a 1000) por capacidade em GB
+│   ├── checkpoint.py        # Persistência atômica de progresso e retomada automática pós-queda
 │   ├── classifier.py        # Extração do número da máquina (1 a 1000 vs não numerados)
+│   ├── cli.py               # Modo Servidor Blindado (Terminal sem GUI + Watchdog Auto-Restart)
 │   ├── config.py            # Constantes, faixas e filtro de arquivos de sistema
 │   ├── detector.py          # Detecção automática dos discos Backup 01 a Backup 05
 │   ├── estimator.py         # Estimador de tempo esperado e medidor de velocidade real dos HDs
-│   ├── fast_io.py           # Motor nativo Win32 (CopyFileExW / MoveFileExW) de alta velocidade
+│   ├── fast_io.py           # Orquestrador isolado do robocopy.exe oficial do Windows
 │   ├── gui.py               # Interface gráfica (Tkinter / TTK) com simulação e progresso
 │   ├── mover.py             # Varredura, movimentação segura entre discos e mesclagem
 │   └── report.py            # Formatação e exportação de relatórios em texto
 ├── dist/
-│   └── OrganizaBackups.exe  # Executável pronto para uso no servidor/PC de backup
+│   ├── OrganizaBackups.exe           # Executável único com interface gráfica + botão Modo Blindado
+│   ├── OrganizaBackups_CLI.exe       # Executável único em Terminal Puro + Watchdog Auto-Restart
+│   └── OrganizaBackups_Portatil/     # Versão em pasta pré-extraída (zero extração temporária)
 ├── .gitignore
 └── README.md
 ```

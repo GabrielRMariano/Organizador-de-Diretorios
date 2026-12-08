@@ -7,8 +7,15 @@ import time
 from typing import Callable
 from organizador.balancer import (
     DiscoveredBackupItem,
+    ProportionalPlan,
     compute_proportional_plan,
     resolve_target_slot_for_item,
+)
+from organizador.checkpoint import (
+    clear_active_checkpoint,
+    load_matching_checkpoint,
+    record_checkpoint_item_done,
+    save_active_checkpoint,
 )
 from organizador.classifier import extract_machine_number
 from organizador.config import (
@@ -20,22 +27,19 @@ from organizador.config import (
 )
 from organizador.fast_io import (
     NativeCopyCancelledError,
-    SMALL_FILE_BATCH_THRESHOLD_BYTES,
-    SMALL_FILE_WORKERS,
     TransferSpeedTracker,
     force_normal_attributes,
     is_entry_reparse_point,
     native_copy_verified,
     native_move_same_volume,
+    run_robocopy_directory_move,
     unlink_fast,
 )
 
 MAX_SAFETY_RESERVE_BYTES = 512 * 1024 * 1024
 MIN_SAFETY_RESERVE_BYTES = 16 * 1024 * 1024
-SPACE_RECHECK_INTERVAL_BYTES = 64 * 1024 * 1024
-LARGE_FILE_SPACE_CHECK_BYTES = 16 * 1024 * 1024
-MTIME_TOLERANCE_SECONDS = 0.01
-UI_PROGRESS_THROTTLE_SECONDS = 0.10
+MTIME_TOLERANCE_SECONDS = 0.02
+UI_PROGRESS_THROTTLE_SECONDS = 0.12
 
 DiskUsageProvider = Callable[[str], tuple[int, int, int]]
 
@@ -91,6 +95,8 @@ class ScanSummary:
     disk_forecasts: dict[str, DiskSpaceForecast] = field(default_factory=dict)
     slot_ranges: dict[str, str] = field(default_factory=dict)
     slot_assigned_bytes: dict[str, int] = field(default_factory=dict)
+    proportional_plan: ProportionalPlan | None = None
+    resumed_from_checkpoint: bool = False
     errors: list[str] = field(default_factory=list)
 
 
@@ -167,17 +173,6 @@ def from_long_path(path: str) -> str:
     if path.startswith("\\\\?\\"):
         return path[4:]
     return path
-
-
-def is_reparse_point(long_path: str) -> bool:
-    try:
-        if os.path.islink(long_path):
-            return True
-        if hasattr(os.path, "isjunction") and os.path.isjunction(long_path):
-            return True
-    except OSError:
-        return False
-    return False
 
 
 def same_filesystem(
@@ -259,25 +254,51 @@ def ensure_sufficient_disk_space(
         )
 
 
+def should_source_replace_values(
+    src_size: int,
+    src_mtime: float,
+    dst_size: int,
+    dst_mtime: float,
+) -> bool:
+    if dst_size == 0 and src_size > 0:
+        return True
+    if src_size == 0 and dst_size > 0:
+        return False
+    if abs(src_mtime - dst_mtime) <= MTIME_TOLERANCE_SECONDS:
+        return src_size > dst_size
+    return src_mtime > dst_mtime + MTIME_TOLERANCE_SECONDS
+
+
 def should_source_replace_destination(
     src_stat: os.stat_result,
     dst_stat: os.stat_result,
 ) -> bool:
-    if dst_stat.st_size == 0 and src_stat.st_size > 0:
-        return True
-    if src_stat.st_size == 0 and dst_stat.st_size > 0:
-        return False
-    if abs(src_stat.st_mtime - dst_stat.st_mtime) <= MTIME_TOLERANCE_SECONDS:
-        return src_stat.st_size > dst_stat.st_size
-    return src_stat.st_mtime > dst_stat.st_mtime + MTIME_TOLERANCE_SECONDS
+    return should_source_replace_values(
+        int(src_stat.st_size),
+        float(src_stat.st_mtime),
+        int(dst_stat.st_size),
+        float(dst_stat.st_mtime),
+    )
 
 
-def index_destination_directory(lp_dst_dir: str) -> dict[str, os.DirEntry]:
-    mapping: dict[str, os.DirEntry] = {}
+def index_destination_metadata(lp_dst_dir: str) -> dict[str, tuple[bool, int, float]]:
+    mapping: dict[str, tuple[bool, int, float]] = {}
     try:
         with os.scandir(lp_dst_dir) as iterator:
             for entry in iterator:
-                mapping[entry.name.lower()] = entry
+                try:
+                    e_is_dir = entry.is_dir(follow_symlinks=False)
+                    if e_is_dir:
+                        mapping[entry.name.lower()] = (True, 0, 0.0)
+                    else:
+                        st = entry.stat(follow_symlinks=False)
+                        mapping[entry.name.lower()] = (
+                            False,
+                            int(st.st_size),
+                            float(st.st_mtime),
+                        )
+                except OSError:
+                    continue
     except OSError:
         pass
     return mapping
@@ -319,7 +340,7 @@ def calculate_task_space_requirements(
             raise OperationCancelledError("Operação cancelada pelo usuário.")
 
         cur_src, cur_dst, cur_dst_exists = stack.pop()
-        dst_index = index_destination_directory(cur_dst) if cur_dst_exists else {}
+        dst_index = index_destination_metadata(cur_dst) if cur_dst_exists else {}
 
         try:
             with os.scandir(cur_src) as iterator:
@@ -332,15 +353,10 @@ def calculate_task_space_requirements(
                         continue
 
                     lower_name = entry.name.lower()
-                    dst_match = dst_index.get(lower_name)
+                    dst_meta = dst_index.get(lower_name)
 
                     if entry_is_dir:
-                        sub_dst_exists = False
-                        if dst_match is not None:
-                            try:
-                                sub_dst_exists = dst_match.is_dir(follow_symlinks=False)
-                            except OSError:
-                                sub_dst_exists = False
+                        sub_dst_exists = bool(dst_meta and dst_meta[0])
                         stack.append(
                             (
                                 entry.path,
@@ -355,26 +371,22 @@ def calculate_task_space_requirements(
                     except OSError:
                         continue
                     src_size = int(src_stat.st_size)
+                    src_mtime = float(src_stat.st_mtime)
                     total_src += src_size
                     file_count += 1
 
-                    if dst_match is None:
-                        net_target += src_size
-                        bytes_to_copy += src_size
-                        continue
-                    try:
-                        if dst_match.is_dir(follow_symlinks=False):
-                            net_target += src_size
-                            bytes_to_copy += src_size
-                            continue
-                        dst_stat = dst_match.stat(follow_symlinks=False)
-                    except OSError:
+                    if dst_meta is None or dst_meta[0]:
                         net_target += src_size
                         bytes_to_copy += src_size
                         continue
 
-                    if should_source_replace_destination(src_stat, dst_stat):
-                        dst_size = int(dst_stat.st_size)
+                    _, dst_size, dst_mtime = dst_meta
+                    if should_source_replace_values(
+                        src_size,
+                        src_mtime,
+                        dst_size,
+                        dst_mtime,
+                    ):
                         net_target += max(0, src_size - dst_size)
                         bytes_to_copy += src_size
                         coexist = min(src_size, dst_size)
@@ -494,37 +506,39 @@ def _discover_single_slot(
             break
         long_source_root = to_long_path(current_scan_root)
         try:
-            entries = sorted(
-                list(os.scandir(long_source_root)),
-                key=lambda item: item.name.lower(),
-            )
+            with os.scandir(long_source_root) as it:
+                raw_entries = [
+                    (
+                        e.name,
+                        e.path,
+                        is_entry_reparse_point(e),
+                        e.is_dir(follow_symlinks=False) if not is_entry_reparse_point(e) else False,
+                    )
+                    for e in it
+                ]
+            raw_entries.sort(key=lambda row: row[0].lower())
         except OSError as exc:
             local_errors.append(
                 f"Erro ao ler {source_slot} ({current_scan_root}): {exc}"
             )
             continue
 
-        for entry in entries:
+        for e_name, _e_path, e_reparse, is_dir in raw_entries:
             if cancel_event and cancel_event.is_set():
                 break
-            normal_entry_path = os.path.join(current_scan_root, entry.name)
+            normal_entry_path = os.path.join(current_scan_root, e_name)
             normalized_entry = os.path.normcase(os.path.abspath(normal_entry_path))
             if normalized_entry in slot_root_set:
                 continue
-            if is_ignored_entry(entry.name, normal_entry_path):
+            if is_ignored_entry(e_name, normal_entry_path):
                 continue
-            if is_entry_reparse_point(entry):
-                continue
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-            except OSError as exc:
-                local_errors.append(f"Erro ao inspecionar {normal_entry_path}: {exc}")
+            if e_reparse:
                 continue
 
             if progress_callback:
-                progress_callback(f"Medindo tamanho: {entry.name} ({source_slot})")
+                progress_callback(f"Medindo tamanho: {e_name} ({source_slot})")
 
-            machine_number = extract_machine_number(entry.name, is_dir)
+            machine_number = extract_machine_number(e_name, is_dir)
             try:
                 size_b, f_count = measure_source_item(
                     to_long_path(normal_entry_path),
@@ -536,7 +550,7 @@ def _discover_single_slot(
 
             discovered.append(
                 DiscoveredBackupItem(
-                    name=entry.name,
+                    name=e_name,
                     is_dir=is_dir,
                     machine_number=machine_number,
                     source_slot=source_slot,
@@ -579,11 +593,104 @@ def _compute_slot_available_budgets(
     return budgets
 
 
+def _build_tasks_for_plan(
+    summary: ScanSummary,
+    slot_paths: dict[str, str],
+    items_by_slot: dict[str, list[DiscoveredBackupItem]],
+    prop_plan: ProportionalPlan,
+    cancel_event: threading.Event | None,
+    usage_provider: DiskUsageProvider | None,
+) -> None:
+    summary.tasks.clear()
+    summary.already_organized_count = 0
+    for fc in summary.disk_forecasts.values():
+        fc.outgoing_bytes = 0
+        fc.incoming_net_bytes = 0
+
+    summary.proportional_plan = prop_plan
+    summary.slot_ranges = dict(prop_plan.slot_ranges)
+    summary.slot_assigned_bytes = dict(prop_plan.slot_assigned_bytes)
+
+    planned_destinations: set[str] = set()
+    for slot in BACKUP_SLOTS:
+        for item in items_by_slot.get(slot, []):
+            if cancel_event and cancel_event.is_set():
+                return
+
+            target_slot = resolve_target_slot_for_item(item.machine_number, prop_plan)
+            if target_slot == item.source_slot and not item.from_staging:
+                summary.already_organized_count += 1
+                continue
+
+            target_root = os.path.abspath(slot_paths[target_slot])
+            target_path = os.path.join(target_root, item.name)
+            normalized_target = os.path.normcase(os.path.abspath(target_path))
+            dest_exists_on_disk = os.path.exists(to_long_path(target_path))
+
+            if dest_exists_on_disk:
+                try:
+                    (
+                        total_src_b,
+                        net_dst_b,
+                        peak_dst_b,
+                        copy_b,
+                        f_count,
+                    ) = calculate_task_space_requirements(
+                        to_long_path(item.source_path),
+                        to_long_path(target_path),
+                        item.is_dir,
+                        cancel_event,
+                    )
+                except OperationCancelledError:
+                    return
+            else:
+                total_src_b = item.size_bytes
+                net_dst_b = item.size_bytes
+                peak_dst_b = item.size_bytes
+                copy_b = item.size_bytes
+                f_count = item.file_count
+
+            will_merge = dest_exists_on_disk or (normalized_target in planned_destinations)
+            planned_destinations.add(normalized_target)
+
+            src_scan_root = os.path.dirname(os.path.abspath(item.source_path))
+            same_disk = same_filesystem(
+                to_long_path(src_scan_root),
+                to_long_path(target_root),
+                usage_provider,
+            )
+            if not same_disk:
+                summary.disk_forecasts[item.source_slot].outgoing_bytes += total_src_b
+                summary.disk_forecasts[target_slot].incoming_net_bytes += net_dst_b
+            elif not will_merge:
+                copy_b = 0
+
+            summary.tasks.append(
+                MoveTask(
+                    name=item.name,
+                    is_dir=item.is_dir,
+                    machine_number=item.machine_number,
+                    source_slot=item.source_slot,
+                    target_slot=target_slot,
+                    source_path=item.source_path,
+                    target_path=target_path,
+                    will_merge=will_merge,
+                    total_source_bytes=total_src_b,
+                    net_target_bytes=net_dst_b,
+                    peak_target_bytes=peak_dst_b,
+                    bytes_to_copy=copy_b,
+                    file_count=f_count,
+                    from_staging=item.from_staging,
+                )
+            )
+
+
 def scan_organization_plan(
     slot_paths: dict[str, str],
     progress_callback: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     usage_provider: DiskUsageProvider | None = None,
+    use_saved_checkpoint: bool = True,
 ) -> ScanSummary:
     summary = ScanSummary()
     validation_errors = validate_slot_paths(slot_paths)
@@ -647,89 +754,40 @@ def scan_organization_plan(
     for slot in BACKUP_SLOTS:
         all_discovered.extend(items_by_slot.get(slot, []))
 
+    saved_plan = (
+        load_matching_checkpoint(slot_paths)
+        if use_saved_checkpoint and usage_provider is None
+        else None
+    )
+    if saved_plan is not None:
+        _build_tasks_for_plan(
+            summary,
+            slot_paths,
+            items_by_slot,
+            saved_plan,
+            cancel_event,
+            usage_provider,
+        )
+        if summary.tasks:
+            summary.resumed_from_checkpoint = True
+            return summary
+        clear_active_checkpoint()
+
     slot_budgets = _compute_slot_available_budgets(
         slot_paths,
         summary.disk_forecasts,
         items_by_slot,
         usage_provider,
     )
-    prop_plan = compute_proportional_plan(all_discovered, slot_budgets)
-    summary.slot_ranges = dict(prop_plan.slot_ranges)
-    summary.slot_assigned_bytes = dict(prop_plan.slot_assigned_bytes)
-
-    planned_destinations: set[str] = set()
-    for slot in BACKUP_SLOTS:
-        for item in items_by_slot.get(slot, []):
-            if cancel_event and cancel_event.is_set():
-                return summary
-
-            target_slot = resolve_target_slot_for_item(item.machine_number, prop_plan)
-            if target_slot == item.source_slot and not item.from_staging:
-                summary.already_organized_count += 1
-                continue
-
-            target_root = os.path.abspath(slot_paths[target_slot])
-            target_path = os.path.join(target_root, item.name)
-            normalized_target = os.path.normcase(os.path.abspath(target_path))
-            dest_exists_on_disk = os.path.exists(to_long_path(target_path))
-
-            if dest_exists_on_disk:
-                try:
-                    (
-                        total_src_b,
-                        net_dst_b,
-                        peak_dst_b,
-                        copy_b,
-                        f_count,
-                    ) = calculate_task_space_requirements(
-                        to_long_path(item.source_path),
-                        to_long_path(target_path),
-                        item.is_dir,
-                        cancel_event,
-                    )
-                except OperationCancelledError:
-                    return summary
-            else:
-                total_src_b = item.size_bytes
-                net_dst_b = item.size_bytes
-                peak_dst_b = item.size_bytes
-                copy_b = item.size_bytes
-                f_count = item.file_count
-
-            will_merge = dest_exists_on_disk or (normalized_target in planned_destinations)
-            planned_destinations.add(normalized_target)
-
-            src_scan_root = os.path.dirname(os.path.abspath(item.source_path))
-            same_disk = same_filesystem(
-                to_long_path(src_scan_root),
-                to_long_path(target_root),
-                usage_provider,
-            )
-            if not same_disk:
-                summary.disk_forecasts[item.source_slot].outgoing_bytes += total_src_b
-                summary.disk_forecasts[target_slot].incoming_net_bytes += net_dst_b
-            elif not will_merge:
-                copy_b = 0
-
-            summary.tasks.append(
-                MoveTask(
-                    name=item.name,
-                    is_dir=item.is_dir,
-                    machine_number=item.machine_number,
-                    source_slot=item.source_slot,
-                    target_slot=target_slot,
-                    source_path=item.source_path,
-                    target_path=target_path,
-                    will_merge=will_merge,
-                    total_source_bytes=total_src_b,
-                    net_target_bytes=net_dst_b,
-                    peak_target_bytes=peak_dst_b,
-                    bytes_to_copy=copy_b,
-                    file_count=f_count,
-                    from_staging=item.from_staging,
-                )
-            )
-
+    fresh_plan = compute_proportional_plan(all_discovered, slot_budgets)
+    _build_tasks_for_plan(
+        summary,
+        slot_paths,
+        items_by_slot,
+        fresh_plan,
+        cancel_event,
+        usage_provider,
+    )
     return summary
 
 
@@ -739,65 +797,33 @@ def move_or_merge_single_file(
     result: TaskExecutionResult,
     cancel_event: threading.Event | None = None,
     usage_provider: DiskUsageProvider | None = None,
-    src_stat: os.stat_result | None = None,
-    dst_entry: os.DirEntry | None = None,
-    is_same_vol: bool | None = None,
     check_space: bool = True,
     speed_tracker: TransferSpeedTracker | None = None,
     progress_ping: Callable[[], None] | None = None,
-    result_lock: threading.Lock | None = None,
 ) -> int:
     if os.path.normcase(from_long_path(lp_src)) == os.path.normcase(from_long_path(lp_dst)):
         return 0
 
-    if src_stat is None:
-        src_stat = os.stat(lp_src)
+    src_stat = os.stat(lp_src)
     src_size = int(src_stat.st_size)
 
     dst_parent = os.path.dirname(lp_dst)
-    if is_same_vol is None:
-        os.makedirs(dst_parent, exist_ok=True)
-        is_same_vol = same_filesystem(os.path.dirname(lp_src), dst_parent, usage_provider)
+    os.makedirs(dst_parent, exist_ok=True)
+    is_same_vol = same_filesystem(os.path.dirname(lp_src), dst_parent, usage_provider)
 
-    dst_exists = False
-    dst_is_dir = False
-    dst_stat: os.stat_result | None = None
-
-    if dst_entry is not None:
-        dst_exists = True
-        try:
-            dst_is_dir = dst_entry.is_dir(follow_symlinks=False)
-            if not dst_is_dir:
-                dst_stat = dst_entry.stat(follow_symlinks=False)
-        except OSError:
-            dst_exists = False
-    elif os.path.exists(lp_dst):
-        dst_exists = True
-        dst_is_dir = os.path.isdir(lp_dst)
-        if not dst_is_dir:
-            dst_stat = os.stat(lp_dst)
-
-    if dst_exists and dst_is_dir:
+    dst_exists = os.path.exists(lp_dst)
+    if dst_exists and os.path.isdir(lp_dst):
         stem, ext = os.path.splitext(lp_dst)
         lp_dst = f"{stem}_arquivo{ext}"
-        if os.path.exists(lp_dst):
-            if os.path.isdir(lp_dst):
-                raise IsADirectoryError(
-                    f"Conflito entre arquivo e pasta em {from_long_path(lp_dst)}"
-                )
-            dst_stat = os.stat(lp_dst)
-            dst_is_dir = False
-        else:
-            dst_exists = False
-            dst_stat = None
+        dst_exists = os.path.exists(lp_dst)
+        if dst_exists and os.path.isdir(lp_dst):
+            raise IsADirectoryError(
+                f"Conflito entre arquivo e pasta em {from_long_path(lp_dst)}"
+            )
 
     if not dst_exists:
         if is_same_vol and native_move_same_volume(lp_src, lp_dst, overwrite=False):
-            if result_lock:
-                with result_lock:
-                    result.moved_files += 1
-            else:
-                result.moved_files += 1
+            result.moved_files += 1
             return 0
 
         copy_file_verified(
@@ -811,21 +837,13 @@ def move_or_merge_single_file(
             progress_ping=progress_ping,
         )
         unlink_fast(lp_src)
-        if result_lock:
-            with result_lock:
-                result.moved_files += 1
-        else:
-            result.moved_files += 1
+        result.moved_files += 1
         return src_size
 
-    assert dst_stat is not None
+    dst_stat = os.stat(lp_dst)
     if should_source_replace_destination(src_stat, dst_stat):
         if is_same_vol and native_move_same_volume(lp_src, lp_dst, overwrite=True):
-            if result_lock:
-                with result_lock:
-                    result.overwritten_newer_files += 1
-            else:
-                result.overwritten_newer_files += 1
+            result.overwritten_newer_files += 1
             return 0
 
         copy_file_verified(
@@ -839,19 +857,11 @@ def move_or_merge_single_file(
             progress_ping=progress_ping,
         )
         unlink_fast(lp_src)
-        if result_lock:
-            with result_lock:
-                result.overwritten_newer_files += 1
-        else:
-            result.overwritten_newer_files += 1
+        result.overwritten_newer_files += 1
         return src_size
 
     unlink_fast(lp_src)
-    if result_lock:
-        with result_lock:
-            result.kept_newer_dest_files += 1
-    else:
-        result.kept_newer_dest_files += 1
+    result.kept_newer_dest_files += 1
     return 0
 
 
@@ -887,9 +897,129 @@ def cleanup_empty_directories(lp_root_dir: str) -> None:
             pass
 
 
+def _prepare_merge_destination_and_estimate(
+    lp_src_dir: str,
+    lp_dst_dir: str,
+    cancel_event: threading.Event | None,
+) -> tuple[int, int, int]:
+    new_files = 0
+    overwritten_files = 0
+    bytes_to_copy = 0
+
+    stack: list[tuple[str, str]] = [(lp_src_dir, lp_dst_dir)]
+    while stack:
+        if cancel_event and cancel_event.is_set():
+            raise OperationCancelledError("Operação cancelada pelo usuário.")
+        cur_src, cur_dst = stack.pop()
+        dst_meta_map = index_destination_metadata(cur_dst) if os.path.isdir(cur_dst) else {}
+
+        try:
+            with os.scandir(cur_src) as it:
+                for entry in it:
+                    if is_entry_reparse_point(entry):
+                        continue
+                    try:
+                        e_is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+
+                    lp_dst_child = os.path.join(cur_dst, entry.name)
+                    if e_is_dir:
+                        stack.append((entry.path, lp_dst_child))
+                        continue
+
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    src_size = int(st.st_size)
+                    src_mtime = float(st.st_mtime)
+
+                    dst_meta = dst_meta_map.get(entry.name.lower())
+                    if dst_meta is None:
+                        new_files += 1
+                        bytes_to_copy += src_size
+                        continue
+                    if dst_meta[0]:
+                        continue
+
+                    _, dst_size, dst_mtime = dst_meta
+                    if dst_size == 0 and src_size > 0:
+                        try:
+                            unlink_fast(lp_dst_child)
+                        except OSError:
+                            pass
+                        overwritten_files += 1
+                        bytes_to_copy += src_size
+                    elif src_size == 0 and dst_size > 0:
+                        try:
+                            unlink_fast(entry.path)
+                        except OSError:
+                            pass
+                    elif should_source_replace_values(src_size, src_mtime, dst_size, dst_mtime):
+                        force_normal_attributes(lp_dst_child)
+                        overwritten_files += 1
+                        bytes_to_copy += src_size
+        except OSError:
+            continue
+
+    return new_files, overwritten_files, bytes_to_copy
+
+
+def _cleanup_skipped_older_source_files(
+    lp_src_dir: str,
+    lp_dst_dir: str,
+    result: TaskExecutionResult,
+) -> None:
+    if not os.path.isdir(lp_src_dir):
+        return
+    stack: list[tuple[str, str]] = [(lp_src_dir, lp_dst_dir)]
+    while stack:
+        cur_src, cur_dst = stack.pop()
+        dst_meta_map = index_destination_metadata(cur_dst) if os.path.isdir(cur_dst) else {}
+        try:
+            with os.scandir(cur_src) as it:
+                for entry in it:
+                    if is_entry_reparse_point(entry):
+                        continue
+                    try:
+                        e_is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    lp_dst_child = os.path.join(cur_dst, entry.name)
+                    if e_is_dir:
+                        stack.append((entry.path, lp_dst_child))
+                        continue
+
+                    try:
+                        src_size = int(entry.stat(follow_symlinks=False).st_size)
+                    except OSError:
+                        continue
+                    dst_meta = dst_meta_map.get(entry.name.lower())
+                    if dst_meta is not None and not dst_meta[0]:
+                        dst_size = dst_meta[1]
+                        if dst_size > 0 or src_size == 0:
+                            try:
+                                unlink_fast(entry.path)
+                                result.kept_newer_dest_files += 1
+                            except OSError as exc:
+                                result.errors.append(
+                                    f"Não foi possível remover duplicado antigo {from_long_path(entry.path)}: {exc}"
+                                )
+                            continue
+                    result.errors.append(
+                        f"Arquivo mantido na origem para segurança: {from_long_path(entry.path)}"
+                    )
+        except OSError:
+            continue
+
+    cleanup_empty_directories(lp_src_dir)
+
+
 def move_or_merge_directory(
     lp_src_dir: str,
     lp_dst_dir: str,
+    task: MoveTask,
     result: TaskExecutionResult,
     cancel_event: threading.Event | None,
     detail_callback: Callable[[str], None] | None,
@@ -908,200 +1038,51 @@ def move_or_merge_directory(
 
     if not dst_exists and is_same_vol:
         if native_move_same_volume(lp_src_dir, lp_dst_dir, overwrite=False):
-            result.moved_files += 1
+            result.moved_files += max(1, task.file_count)
             return
+
+    if dst_exists:
+        est_new, est_overwritten, est_bytes = _prepare_merge_destination_and_estimate(
+            lp_src_dir,
+            lp_dst_dir,
+            cancel_event,
+        )
+    else:
+        est_new = max(1, task.file_count)
+        est_overwritten = 0
+        est_bytes = task.total_source_bytes
+
+    if not is_same_vol and est_bytes > 0:
+        ensure_sufficient_disk_space(dst_parent, est_bytes, usage_provider)
 
     os.makedirs(lp_dst_dir, exist_ok=True)
-    result_lock = threading.Lock()
-    bytes_since_space_check = 0
-    aborted_for_space = False
 
-    small_queue: list[tuple[str, str, os.stat_result, os.DirEntry | None, str]] = []
+    def _ping() -> None:
+        if detail_callback:
+            detail_callback("robocopy")
 
-    def flush_small_batch(pool: ThreadPoolExecutor) -> None:
-        nonlocal bytes_since_space_check, aborted_for_space
-        if not small_queue:
-            return
-        batch = list(small_queue)
-        small_queue.clear()
+    try:
+        rc, robo_output = run_robocopy_directory_move(
+            src_dir=lp_src_dir,
+            dst_dir=lp_dst_dir,
+            cancel_event=cancel_event,
+            progress_ping=_ping,
+        )
+    except NativeCopyCancelledError as exc:
+        raise OperationCancelledError(str(exc)) from exc
 
-        batch_bytes = sum(int(st.st_size) for _, _, st, _, _ in batch)
-        if not is_same_vol and (
-            bytes_since_space_check + batch_bytes >= SPACE_RECHECK_INTERVAL_BYTES
-        ):
-            ensure_sufficient_disk_space(lp_dst_dir, batch_bytes, usage_provider)
-            bytes_since_space_check = 0
+    if rc >= 8:
+        tail = robo_output[-350:] if robo_output else f"código {rc}"
+        result.errors.append(f"Robocopy reportou falha ({tail})")
+        return
 
-        def _worker(item: tuple[str, str, os.stat_result, os.DirEntry | None, str]) -> int:
-            s_file, d_file, s_stat, d_ent, _fname = item
-            if cancel_event and cancel_event.is_set():
-                return 0
-            return move_or_merge_single_file(
-                lp_src=s_file,
-                lp_dst=d_file,
-                result=result,
-                cancel_event=cancel_event,
-                usage_provider=usage_provider,
-                src_stat=s_stat,
-                dst_entry=d_ent,
-                is_same_vol=is_same_vol,
-                check_space=False,
-                speed_tracker=speed_tracker,
-                result_lock=result_lock,
-            )
+    result.moved_files += est_new
+    result.overwritten_newer_files += est_overwritten
+    if speed_tracker is not None and est_bytes > 0:
+        speed_tracker.add_bytes(est_bytes)
 
-        futures = [pool.submit(_worker, it) for it in batch]
-        for idx, fut in enumerate(futures):
-            s_path = batch[idx][0]
-            fname = batch[idx][4]
-            try:
-                written = fut.result()
-                bytes_since_space_check += written
-            except OperationCancelledError:
-                return
-            except DiskFullTransferError as exc:
-                with result_lock:
-                    result.errors.append(str(exc))
-                aborted_for_space = True
-                return
-            except Exception as exc:
-                with result_lock:
-                    result.errors.append(
-                        f"Falha em {from_long_path(s_path)}: {exc}"
-                    )
-            if detail_callback:
-                detail_callback(fname)
-
-    dir_stack: list[tuple[str, str, bool]] = [(lp_src_dir, lp_dst_dir, dst_exists)]
-
-    with ThreadPoolExecutor(max_workers=SMALL_FILE_WORKERS) as small_pool:
-        while dir_stack and not aborted_for_space:
-            if cancel_event and cancel_event.is_set():
-                return
-
-            cur_src, cur_dst, cur_dst_existed = dir_stack.pop()
-            try:
-                os.makedirs(cur_dst, exist_ok=True)
-            except OSError as exc:
-                result.errors.append(
-                    f"Erro criando pasta {from_long_path(cur_dst)}: {exc}"
-                )
-                continue
-
-            dst_index = index_destination_directory(cur_dst) if cur_dst_existed else {}
-
-            try:
-                entries = list(os.scandir(cur_src))
-            except OSError as exc:
-                result.errors.append(
-                    f"Erro lendo pasta {from_long_path(cur_src)}: {exc}"
-                )
-                continue
-
-            for entry in entries:
-                if cancel_event and cancel_event.is_set():
-                    return
-                if is_entry_reparse_point(entry):
-                    continue
-                try:
-                    entry_is_dir = entry.is_dir(follow_symlinks=False)
-                except OSError:
-                    continue
-
-                dst_match = dst_index.get(entry.name.lower())
-                lp_dst_child = os.path.join(cur_dst, entry.name)
-
-                if entry_is_dir:
-                    sub_existed = False
-                    if dst_match is not None:
-                        try:
-                            sub_existed = dst_match.is_dir(follow_symlinks=False)
-                        except OSError:
-                            sub_existed = False
-                    dir_stack.append((entry.path, lp_dst_child, sub_existed))
-                    continue
-
-                try:
-                    src_stat = entry.stat(follow_symlinks=False)
-                except OSError as exc:
-                    result.errors.append(
-                        f"Falha ao ler {from_long_path(entry.path)}: {exc}"
-                    )
-                    continue
-
-                fsize = int(src_stat.st_size)
-                if not is_same_vol and fsize < SMALL_FILE_BATCH_THRESHOLD_BYTES:
-                    small_queue.append(
-                        (entry.path, lp_dst_child, src_stat, dst_match, entry.name)
-                    )
-                    if len(small_queue) >= 64:
-                        try:
-                            flush_small_batch(small_pool)
-                        except DiskFullTransferError as exc:
-                            result.errors.append(str(exc))
-                            aborted_for_space = True
-                            break
-                    continue
-
-                if small_queue:
-                    try:
-                        flush_small_batch(small_pool)
-                    except DiskFullTransferError as exc:
-                        result.errors.append(str(exc))
-                        aborted_for_space = True
-                        break
-                    if aborted_for_space:
-                        break
-
-                need_space_probe = not is_same_vol and (
-                    fsize >= LARGE_FILE_SPACE_CHECK_BYTES
-                    or bytes_since_space_check + fsize >= SPACE_RECHECK_INTERVAL_BYTES
-                )
-                if detail_callback:
-                    detail_callback(entry.name)
-
-                def _ping(fn: str = entry.name) -> None:
-                    if detail_callback:
-                        detail_callback(fn)
-
-                try:
-                    written = move_or_merge_single_file(
-                        lp_src=entry.path,
-                        lp_dst=lp_dst_child,
-                        result=result,
-                        cancel_event=cancel_event,
-                        usage_provider=usage_provider,
-                        src_stat=src_stat,
-                        dst_entry=dst_match,
-                        is_same_vol=is_same_vol,
-                        check_space=need_space_probe,
-                        speed_tracker=speed_tracker,
-                        progress_ping=_ping,
-                    )
-                    if need_space_probe:
-                        bytes_since_space_check = 0
-                    else:
-                        bytes_since_space_check += written
-                except OperationCancelledError:
-                    return
-                except DiskFullTransferError as exc:
-                    result.errors.append(str(exc))
-                    aborted_for_space = True
-                    break
-                except Exception as exc:
-                    result.errors.append(
-                        f"Falha em {from_long_path(entry.path)}: {exc}"
-                    )
-
-        if small_queue and not aborted_for_space and not (cancel_event and cancel_event.is_set()):
-            try:
-                flush_small_batch(small_pool)
-            except DiskFullTransferError as exc:
-                result.errors.append(str(exc))
-                aborted_for_space = True
-
-    if not aborted_for_space and not (cancel_event and cancel_event.is_set()):
-        cleanup_empty_directories(lp_src_dir)
+    if os.path.isdir(lp_src_dir):
+        _cleanup_skipped_older_source_files(lp_src_dir, lp_dst_dir, result)
 
 
 def infer_slot_paths_from_tasks(
@@ -1279,7 +1260,7 @@ def execute_single_transfer(
 
     def on_detail(current_file: str, item_name: str = task.name) -> None:
         if progress_emit:
-            progress_emit(f"{item_name} -> {current_file}")
+            progress_emit(f"{item_name} ({task.source_slot} -> {task.target_slot})")
 
     if progress_emit:
         progress_emit(f"{task.name} ({task.source_slot} -> {task.target_slot})")
@@ -1288,6 +1269,7 @@ def execute_single_transfer(
         move_or_merge_directory(
             lp_src_dir=lp_src,
             lp_dst_dir=lp_dst,
+            task=task,
             result=result,
             cancel_event=cancel_event,
             detail_callback=on_detail,
@@ -1346,6 +1328,18 @@ def select_disjoint_transfer_wave(
         busy_hardware_keys.add(src_key)
         busy_hardware_keys.add(dst_key)
         wave.append(task)
+        if len(wave) >= 2:
+            deferred_same_pass.extend(
+                t
+                for t in ordered_pending[ordered_pending.index(task) + 1 :]
+                if os.path.exists(to_long_path(t.source_path))
+            )
+            missing_sources.extend(
+                t
+                for t in ordered_pending[ordered_pending.index(task) + 1 :]
+                if not os.path.exists(to_long_path(t.source_path))
+            )
+            break
 
     return wave, deferred_same_pass, missing_sources
 
@@ -1358,6 +1352,7 @@ def execute_organization_plan(
     slot_paths: dict[str, str] | None = None,
     usage_provider: DiskUsageProvider | None = None,
     timing_callback: Callable[[int, int, float, float, float | None], None] | None = None,
+    proportional_plan: ProportionalPlan | None = None,
 ) -> ExecutionSummary:
     summary = ExecutionSummary()
     total_tasks = len(tasks)
@@ -1365,6 +1360,9 @@ def execute_organization_plan(
         return summary
 
     resolved_slots = infer_slot_paths_from_tasks(tasks, slot_paths)
+    if proportional_plan is not None and usage_provider is None:
+        save_active_checkpoint(resolved_slots, proportional_plan)
+
     pending = [MoveTask(**vars(t)) for t in tasks]
     completed_count = 0
     pass_number = 0
@@ -1476,7 +1474,7 @@ def execute_organization_plan(
                         f"{t.source_slot}->{t.target_slot}" for t in wave
                     )
                     emit_log(
-                        f"[PARALELO] Transferindo simultaneamente entre HDs independentes: {pairs_desc}"
+                        f"[PARALELO] Robocopy isolado entre HDs independentes: {pairs_desc}"
                     )
 
                 def _run_one(t: MoveTask) -> TaskExecutionResult:
@@ -1524,6 +1522,10 @@ def execute_organization_plan(
                         for err in res.errors[:5]:
                             emit_log(f"   - {err}")
                     else:
+                        if usage_provider is None:
+                            record_checkpoint_item_done(
+                                f"{res.task.source_slot}|{res.task.name.lower()}->{res.task.target_slot}"
+                            )
                         mb_s = speed_tracker.current_mb_per_sec()
                         speed_txt = f", vel={mb_s:.1f} MB/s" if mb_s >= 0.1 else ""
                         details = (
@@ -1576,6 +1578,8 @@ def execute_organization_plan(
                     total_source_bytes=candidate_task.total_source_bytes,
                     net_target_bytes=candidate_task.total_source_bytes,
                     peak_target_bytes=candidate_task.total_source_bytes,
+                    bytes_to_copy=candidate_task.total_source_bytes,
+                    file_count=candidate_task.file_count,
                 )
                 try:
                     stage_res = execute_single_transfer(
@@ -1633,5 +1637,12 @@ def execute_organization_plan(
         summary.total_transferred_bytes = speed_tracker.total_bytes
         summary.average_speed_mb_s = speed_tracker.average_mb_per_sec()
         summary.elapsed_seconds = speed_tracker.elapsed_seconds()
+        if (
+            usage_provider is None
+            and not summary.cancelled
+            and summary.total_with_errors == 0
+            and summary.total_skipped_full_disk == 0
+        ):
+            clear_active_checkpoint()
 
     return summary

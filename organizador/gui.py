@@ -8,6 +8,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import traceback
 from organizador.admin import is_admin, relaunch_as_admin
+from organizador.checkpoint import clear_active_checkpoint, save_active_checkpoint
+from organizador.cli import launch_detached_watchdog_console
 from organizador.config import (
     APP_TITLE,
     BACKUP_SLOTS,
@@ -260,9 +262,17 @@ class BackupOrganizerApp:
         )
         self.btn_execute.pack(side=tk.LEFT, padx=(0, 8))
 
+        self.btn_watchdog_cli = ttk.Button(
+            controls_frame,
+            text="3. Modo Terminal Blindado",
+            style="Action.TButton",
+            command=self.switch_to_watchdog_cli,
+        )
+        self.btn_watchdog_cli.pack(side=tk.LEFT, padx=(0, 8))
+
         self.btn_benchmark = ttk.Button(
             controls_frame,
-            text="Medir Velocidade / Tempo",
+            text="Medir Velocidade",
             command=self.run_disk_benchmark_async,
         )
         self.btn_benchmark.pack(side=tk.LEFT, padx=(0, 8))
@@ -530,8 +540,7 @@ class BackupOrganizerApp:
         self.is_running = True
         self.cancel_event.clear()
         self._set_running_ui_state(True)
-        self.progress_bar.configure(mode="indeterminate")
-        self.progress_bar.start(12)
+        self.progress_bar.configure(mode="determinate", maximum=100, value=15)
         self.progress_text.set("Analisando discos e calculando espaço necessário...")
         self._append_log("Analisando itens e espaço livre em cada HD...")
 
@@ -562,8 +571,7 @@ class BackupOrganizerApp:
         scan: ScanSummary,
         execute_after: bool,
     ) -> None:
-        self.progress_bar.stop()
-        self.progress_bar.configure(mode="determinate")
+        self.progress_bar.configure(mode="determinate", value=0)
         self.is_running = False
         self._set_running_ui_state(False)
         self._refresh_all_slot_indicators()
@@ -613,6 +621,11 @@ class BackupOrganizerApp:
         )
         self.btn_export.configure(state=tk.NORMAL)
 
+        if scan.resumed_from_checkpoint:
+            self._append_log(
+                "[CHECKPOINT DETECTADO] Retomando plano proporcional em andamento "
+                "exatamente a partir das pastas restantes."
+            )
         self._append_log(
             f"Simulação concluída: {scan.already_organized_count} já corretos, "
             f"{move_count} para mover, {merge_count} para mesclar | "
@@ -732,9 +745,10 @@ class BackupOrganizerApp:
 
         tasks_copy = list(scan.tasks)
         slots_copy = dict(slot_paths)
+        plan_copy = scan.proportional_plan
         worker = threading.Thread(
             target=self._execution_worker,
-            args=(tasks_copy, slots_copy),
+            args=(tasks_copy, slots_copy, plan_copy),
             daemon=True,
         )
         worker.start()
@@ -743,6 +757,7 @@ class BackupOrganizerApp:
         self,
         tasks: list[MoveTask],
         slot_paths: dict[str, str],
+        proportional_plan,
     ) -> None:
         try:
             def on_progress(current: int, total: int, detail: str) -> None:
@@ -769,6 +784,7 @@ class BackupOrganizerApp:
                 cancel_event=self.cancel_event,
                 slot_paths=slot_paths,
                 timing_callback=on_timing,
+                proportional_plan=proportional_plan,
             )
             self.ui_queue.put(("done", summary))
         except Exception as exc:
@@ -810,14 +826,64 @@ class BackupOrganizerApp:
             f"Volume a copiar: {format_bytes(est.total_bytes_to_copy)} ({est.total_files} arq.)"
         )
 
+    def switch_to_watchdog_cli(self) -> None:
+        if self.is_running:
+            return
+        slot_paths = self._collect_slot_paths()
+        problems = validate_slot_paths(slot_paths)
+        if problems:
+            messagebox.showerror(
+                APP_TITLE,
+                "Corrija os caminhos dos HDs antes de abrir o Modo Terminal Blindado:\n\n"
+                + "\n".join(problems),
+            )
+            return
+
+        if not is_admin():
+            elevate_now = messagebox.askyesno(
+                APP_TITLE,
+                "O aplicativo ainda não está com permissão de Administrador.\n"
+                "Deseja solicitar permissão de Administrador primeiro?",
+            )
+            if elevate_now:
+                self._handle_elevate()
+                return
+
+        confirm = messagebox.askyesno(
+            APP_TITLE,
+            "Iniciar o MODO SERVIDOR BLINDADO (Terminal + Robocopy + Watchdog Auto-Restart)?\n\n"
+            "• A transferência rodará em um console puro do Windows (zero risco de travamento gráfico).\n"
+            "• O progresso é salvo a cada pasta (checkpoint).\n"
+            "• Se qualquer falha ocorrer, o Watchdog retoma sozinho automaticamente até concluir 100%.\n\n"
+            "Esta janela gráfica será fechada e o console blindado assumirá.",
+        )
+        if not confirm:
+            return
+
+        if (
+            self.last_scan is not None
+            and self.last_scan.proportional_plan is not None
+            and self.last_slot_paths == slot_paths
+        ):
+            save_active_checkpoint(slot_paths, self.last_scan.proportional_plan)
+        else:
+            clear_active_checkpoint()
+
+        if launch_detached_watchdog_console(slot_paths, auto_yes=True):
+            self.root.destroy()
+            sys.exit(0)
+        messagebox.showerror(
+            APP_TITLE,
+            "Não foi possível abrir o console do Modo Terminal Blindado.",
+        )
+
     def run_disk_benchmark_async(self) -> None:
         if self.is_running:
             return
         slot_paths = self._collect_slot_paths()
         self.is_running = True
         self._set_running_ui_state(True)
-        self.progress_bar.configure(mode="indeterminate")
-        self.progress_bar.start(12)
+        self.progress_bar.configure(mode="determinate", maximum=100, value=25)
         self.progress_text.set("Medindo velocidade real de gravação entre os HDs...")
         self._append_log("Executando teste rápido de velocidade física entre os discos...")
 
@@ -836,7 +902,6 @@ class BackupOrganizerApp:
             self.ui_queue.put(("worker_error", str(exc)))
 
     def _on_benchmark_finished(self, bench: DiskBenchmarkResult) -> None:
-        self.progress_bar.stop()
         self.progress_bar.configure(mode="determinate", value=0)
         self.is_running = False
         self._set_running_ui_state(False)
@@ -875,6 +940,7 @@ class BackupOrganizerApp:
         normal_or_disabled = tk.DISABLED if running else tk.NORMAL
         self.btn_simulate.configure(state=normal_or_disabled)
         self.btn_execute.configure(state=normal_or_disabled)
+        self.btn_watchdog_cli.configure(state=normal_or_disabled)
         self.btn_benchmark.configure(state=normal_or_disabled)
         self.btn_detect.configure(state=normal_or_disabled)
         self.btn_parent_folder.configure(state=normal_or_disabled)
@@ -955,8 +1021,7 @@ class BackupOrganizerApp:
         self.root.after(80, self._drain_queue)
 
     def _handle_worker_error(self, error_text: str) -> None:
-        self.progress_bar.stop()
-        self.progress_bar.configure(mode="determinate")
+        self.progress_bar.configure(mode="determinate", value=0)
         self.is_running = False
         self.active_transfer_start = None
         self.using_byte_progress = False

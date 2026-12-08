@@ -25,6 +25,8 @@ MAX_MACHINE_NUMBER = 1000
 FALLBACK_SLOT = "Backup 05"
 
 STAGING_DIR_NAME = ".organiza_staging_temp"
+CHECKPOINT_FILENAME = "plano_execucao_ativo.json"
+NATIVE_FAULT_LOG = "organiza_backups_crash_nativo.log"
 
 IGNORED_SYSTEM_NAMES = {
     "$recycle.bin",
@@ -46,6 +48,8 @@ IGNORED_SYSTEM_NAMES = {
     "thumbs.db",
     "indexervolumeguid",
     STAGING_DIR_NAME,
+    CHECKPOINT_FILENAME,
+    NATIVE_FAULT_LOG,
 }
 
 COMPOUND_EXTENSIONS = (
@@ -101,7 +105,9 @@ def is_ignored_entry(name: str, full_path: str) -> bool:
         return True
     if lowered.startswith("relatorio_organizacao_") and lowered.endswith(".txt"):
         return True
-    if lowered == "organiza_backups_erro.log":
+    if lowered in ("organiza_backups_erro.log", NATIVE_FAULT_LOG, CHECKPOINT_FILENAME):
+        return True
+    if lowered.endswith(".json.tmp"):
         return True
     normalized_full = os.path.normcase(os.path.abspath(full_path))
     if normalized_full == get_runtime_executable_path():
